@@ -47,11 +47,18 @@ RWTexture2D<float> gRoughness;
 
 // Cluster history (read only here).
 StructuredBuffer<SpecClusterHistory> clusterHistory;
+#if CLUSTER_FIXED_RAYS
+StructuredBuffer<uint> clusterLockState;
+StructuredBuffer<SpecClusterHistory> partialFit;
+#endif
 
 
 struct ClusterSpatialReuse
 {
+    uint standalone;
+    uint smoothTakeover;
     uint2 frameDim = {};
+    uint specBegin;
     uint specSize = 0;
 
     float3 bboxMin;
@@ -171,7 +178,7 @@ struct ClusterSpatialReuse
     {
         if (idx >= specSize) return;
 
-        const uint2 pixel = decodeSpecSrcPixel(specSrc[idx], frameDim);
+        const uint2 pixel = decodeSpecSrcPixel(specSrc[specBegin + idx], frameDim);
         if (any(pixel >= frameDim)) return;
         const uint pixIdx = pixel.y * frameDim.x + pixel.x;
 
@@ -185,12 +192,17 @@ struct ClusterSpatialReuse
         float cosLobe = 1.f;
         evalConeLobe(roughness, tanLobe, cosLobe);
 
+#if CLUSTER_FIXED_RAYS
+        const bool fitted = standalone != 0u || (clusterLockState[pixIdx] >> 16) == kFixedDirectionFitted;
+#else
+        const bool fitted = standalone != 0u;
+#endif
         const ClusterSet self = unpackClusterSet(clusterHistory[pixIdx]);
         ClusterSet merged = self;
 
         // Locked pixels keep the frozen mixture. Gathering from neighbours that
         // are still accumulating would write their jitter into specInput.
-        if (enableSpatialReuse != 0 && numTaps > 0 && !isClusterLocked(self, lockCount))
+        if (!fitted && enableSpatialReuse != 0 && numTaps > 0 && !isClusterLocked(self, lockCount))
         {
             ClusterAccum acc = emptyClusterAccum();
 
@@ -310,7 +322,32 @@ struct ClusterSpatialReuse
 
         // Restore the training path's slot convention (slot 0 nearest) before the
         // mixture reaches the network. History keeps its own stable slot identity.
-        const ClusterSet outCs = sortClusterSetByDepth(merged);
+        // A fixed-direction refit already uses the reference Lloyd slot order, including empty cells.
+        ClusterSet outCs = merged;
+        if (!fitted) outCs = sortClusterSetByDepth(merged);
+
+#if CLUSTER_FIXED_RAYS
+        if (smoothTakeover != 0u && (clusterLockState[pixIdx] >> 16) == kFixedDirectionPriming)
+        {
+            ClusterSet target = unpackClusterSet(partialFit[pixIdx]);
+            // Keep the first stopped frame on the ordinary path. Ease in
+            // while there are few directions and ease out into the full fit.
+            float fraction = smoothstep(1.f, 32.f, target.n[0]);
+            for (uint k = 0; k < kClusterCount; ++k)
+            {
+                float oldMass = (1.f - fraction) * outCs.w[k];
+                float newMass = fraction * target.w[k];
+                float w = oldMass + newMass;
+                float f = newMass / max(w, 1e-12f);
+                float delta = target.t[k] - outCs.t[k];
+                float variance = lerp(outCs.sigma[k] * outCs.sigma[k], target.sigma[k] * target.sigma[k], f)
+                    + f * (1.f - f) * delta * delta;
+                outCs.t[k] = w > 0.f ? outCs.t[k] + f * delta : 0.f;
+                outCs.sigma[k] = w > 0.f ? sqrt(max(variance, 0.f)) : 0.f;
+                outCs.w[k] = w;
+            }
+        }
+#endif
 
         [unroll]
         for (uint k = 0; k < kClusterCount; ++k)

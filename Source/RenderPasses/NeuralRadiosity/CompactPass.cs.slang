@@ -25,12 +25,7 @@ RWStructuredBuffer<uint> specIndex;
 RWStructuredBuffer<SpecNetInput> specInput;
 RWStructuredBuffer<uint> specSrc;
 
-// Compacted totals from PrefixSum: [0] diffuse, [1] specular (bytes 0 and 4).
 ByteAddressBuffer batchCounts;
-
-// Must match RayBatchBuffer / kModelBatchAlign on the CPU.
-static const uint kModelBatchAlign = 256;
-
 
 struct CompactPass
 {
@@ -38,9 +33,10 @@ struct CompactPass
     uint frameCount = 0;
     uint diffSize = 0;
     uint specSize = 0;
-    /// Diffuse and specular share one input buffer: specular rows first, diffuse
-    /// rows after the padded specular rows (RayBatchBuffer::diffInputOffset()).
-    uint sharedIO = 0;
+    uint specBegin;
+    uint diffBegin;
+    uint diffOffset;
+    uint firstWindow;
 
     float3 bboxMin;
     float3 bboxMax;
@@ -52,13 +48,19 @@ struct CompactPass
 
         if (diffActive[pixIdx] != 0)
         {
-            uint diffOffset = 0;
-            if (sharedIO != 0)
+            const uint row = diffIndex[pixIdx] - diffBegin;
+            uint offset = diffOffset;
+            if (firstWindow != 0)
             {
-                const uint specRows = (batchCounts.Load(4) + kModelBatchAlign - 1) & ~(kModelBatchAlign - 1);
-                diffOffset = (specRows * SpecNetInput::paddedDim + DiffNetInput::paddedDim - 1) / DiffNetInput::paddedDim;
+                // The first window is dispatched before the host reads counts.
+                // Both size fields initially contain the window capacity.
+                const uint specRows = min(specSize, batchCounts.Load(4));
+                if (row >= diffSize - specRows) return;
+                const uint paddedRows = (specRows + 255u) & ~255u; // kModelBatchAlign
+                offset = (paddedRows * SpecNetInput::paddedDim + DiffNetInput::paddedDim - 1) / DiffNetInput::paddedDim;
             }
-            const uint diffIdx = diffOffset + diffIndex[pixIdx];
+            else if (row >= diffSize) return;
+            const uint diffIdx = offset + row;
             writeDiffInputGBuffer(
                 diffInput, diffIdx,
                 (Real3) ((gPos[pixel].xyz - bboxMin) / (bboxMax - bboxMin)),
@@ -71,8 +73,10 @@ struct CompactPass
 
         if (specActive[pixIdx] != 0)
         {
-            const uint specIdx = specIndex[pixIdx];
-            specSrc[specIdx] = pixIdx;
+            const uint globalRow = specIndex[pixIdx];
+            if (firstWindow != 0) specSrc[globalRow] = pixIdx;
+            const uint specIdx = globalRow - specBegin;
+            if (specIdx >= specSize) return;
             writeSpecInputGBuffer(
                 specInput, specIdx,
                 (Real3) (gPos[pixel].xyz),

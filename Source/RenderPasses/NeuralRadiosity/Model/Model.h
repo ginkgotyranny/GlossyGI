@@ -104,6 +104,7 @@ public:
     float emaDecay() const { return mEmaDecay; }
 
     void inference(ModelIOPtrs diffPtrs, ModelIOPtrs specPtrs);
+    void trainThenSignalInference(ModelIOPtrs diffPtrs, ModelIOPtrs specPtrs);
     void train(ModelIOPtrs diffPtrs, ModelIOPtrs specPtrs);
     // Opt-in readbacks only; no optimizer step or mutation of model/batch inputs.
     void setTrainingDiagnostics(bool enabled) { mTrainingDiagnostics = enabled; }
@@ -124,6 +125,7 @@ private:
     
     cudaStream_t mInferenceStream;
     cudaStream_t mTrainStream;
+    cudaEvent_t mWeightsReady = nullptr;
     bool mOnline = false;
     float mLearningRate = NCR_ADAM_LR;
     float mEmaDecay = NCR_EMA_DECAY;

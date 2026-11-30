@@ -549,11 +549,20 @@ struct ClusterLockState
     float outlier;
     float drift;
     // Upper 16 bits of the existing u32: reference depth for a repeated GGX
-    // visibility probe. 0 = uninitialized, 0xffff = miss, 0xfffe = pending reset, otherwise fp16 depth.
+    // visibility probe. Finite fp16 magnitudes represent depth, with the sign
+    // marking a bright source. Reserved NaNs encode misses and recovery states.
     uint visibilityDepth;
 };
 
 /// Drift quantization: 8 bits in units of 1/64 cone radius (saturates at ~4).
+static const uint kFixedDirectionPriming = 0xfff7u;
+static const uint kStartFixedOnStop = 0xfff6u;
+static const uint kFixedDirectionFitted = 0xfff5u;
+bool isFixedDirectionState(uint depth)
+{
+    return depth == kFixedDirectionPriming || depth == kFixedDirectionFitted;
+}
+static const uint kFrequencyRebuild = 0xfffdu; // Refill with independent baseline samples until relock.
 static const uint kVisibilityResetPending = 0xfffeu; // Reserved fp16 NaN: rebuild on next baseline.
 
 static const float kLockDriftScale = 64.f;
@@ -591,12 +600,27 @@ uint packVisibilityDepth(bool hitValid, float t)
     return hitValid ? (f32tof16Rne(clamp(t, 6.103515625e-5f, 65504.f)) & 0xffffu) : 0xffffu;
 }
 
+// Finite hit distances use positive fp16. The sign bit can tag an observed
+// bright source while preserving the full depth precision and the NaN sentinels.
+static const uint kBrightVisibilityMiss = 0xfff9u;
+
+bool isVisibilityReference(uint value)
+{
+    return value == 0xffffu || value == kBrightVisibilityMiss ||
+        (value != 0u && (value & 0x7fffu) < 0x7c00u);
+}
+
+bool wasBrightVisibilitySample(uint value)
+{
+    return (value >= 0x8000u && value < 0xfc00u) || value == kBrightVisibilityMiss;
+}
+
 bool visibilityDepthChanged(uint previous, bool hitValid, float t, float epsScene)
 {
     if (previous == 0) return false;
-    if (previous == 0xffffu) return hitValid;
+    if (previous == 0xffffu || previous == kBrightVisibilityMiss) return hitValid;
     if (!hitValid) return true;
-    const float oldT = f16tof32(previous);
+    const float oldT = f16tof32(previous & 0x7fffu);
     // Allow fp16 quantization and ray intersection round-off, independently of
     // the cone width. A wide cone must not hide a moving reflected object.
     return abs(t - oldT) > max(2.f * epsScene, 0.002f * oldT);

@@ -767,8 +767,13 @@ void NeuralRadiosity::bakeExport(RenderContext* pRenderContext)
         baker.record("value {}needDiff {}", prefix, pBatch->needDiff ? 1 : 0);
         baker.record("value {}needSpec {}", prefix, pBatch->needSpec ? 1 : 0);
         baker.record("value {}needAll {}", prefix, pBatch->needAll ? 1 : 0);
-        baker.record("value {}sharedIO {}", prefix, pBatch->sharedIO ? 1 : 0);
-        baker.record("value {}diffStride {}", prefix, pBatch->sharedIO ? pBatch->diffStride : 0);
+        // Since the stage4-ver5 snapshot the layout is RayBatchBuffer::IOLayout (the render batch's
+        // window layout shares one buffer between the two networks, and with the RHS batch).
+        const bool sharedIO = pBatch->ioLayout != RayBatchBuffer::IOLayout::Independent;
+        baker.record("value {}sharedIO {}", prefix, sharedIO ? 1 : 0);
+        baker.record("value {}diffStride {}", prefix, sharedIO ? pBatch->diffStride : 0);
+        baker.record("value {}ioLayout {}", prefix, (int)pBatch->ioLayout);
+        baker.record("value {}ioChunks {}", prefix, pBatch->ioChunks);
     }
     baker.record("value renderMode {}", (int)mRenderMode);
     // How fast the desktop's first-person camera moves (units per second), for the phone's own controls.
@@ -788,7 +793,7 @@ void NeuralRadiosity::bakeExport(RenderContext* pRenderContext)
         baker.named("cluster.prevPos", mpPrevPos);
         baker.named("cluster.prevDir", mpPrevDir);
         baker.named("cluster.prevNormal", mpPrevNormal);
-        baker.named("cluster.prevRoughness", mpPrevRoughness);
+        // The previous roughness is the fourth channel of prevPos since the stage4-ver5 snapshot.
         // The visibility check's recovery countdown is a third ping-pong pair; the frequency check's
         // counters live across frames in one buffer; the ray budget's counters are cleared before
         // every ConeTraceScreen (host step clearstats).

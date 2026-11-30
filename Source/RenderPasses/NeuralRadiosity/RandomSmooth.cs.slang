@@ -77,7 +77,7 @@ struct RandomSmooth
     uint enableDiff = 1;
     uint enableSpec = 1;
     /// 0: the diffuse network trains on rough samples only (NeuralRadiosity::mDiffTrainOnGlossy).
-    uint diffTrainOnGlossy = 0;
+    uint diffTrainOnGlossy = 1;
 
     void generatePath(const uint idx, const uint loopIdx, out PathState path)
     {

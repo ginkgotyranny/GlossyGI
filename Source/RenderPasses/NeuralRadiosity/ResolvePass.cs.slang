@@ -7,6 +7,7 @@ RWTexture2D<uint> gActive;
 RWTexture2D<float4> gColor;
 
 RWTexture2D<float4> tempColor;
+RWTexture2D<float4> prevPosRoughness;
 
 // Output G-Buffer channels
 RWTexture2D<float4> gPos;
@@ -47,6 +48,9 @@ struct ResolvePass
 
     uint2 frameDim = {};
     uint frameCount = 0;
+    uint savePrevPos;
+    uint diffBegin;
+    uint specBegin;
     uint diffSize = 0;
     uint specSize = 0;
     /// First diffuse row in diffColor; nonzero when it shares a buffer with specColor.
@@ -64,17 +68,23 @@ struct ResolvePass
 
         if (specActive[pixIdx] != 0)
         {
-            const uint specIdx = specIndex[pixIdx];
+            const uint specIdx = specIndex[pixIdx] - specBegin;
+            if (specIdx >= specSize) return;
             color *= specColor[specIdx].toFloat4();
             gColor[pixel] = color;
         }
         else if (diffActive[pixIdx] != 0)
         {
-            const uint diffIdx = diffColorOffset + diffIndex[pixIdx];
+            const uint row = diffIndex[pixIdx] - diffBegin;
+            if (row >= diffSize) return;
+            const uint diffIdx = diffColorOffset + row;
             color *= diffColor[diffIdx].toFloat4();
             gColor[pixel] = color;
         }
 
+        else if (specBegin != 0 || diffBegin != 0) return;
+
+        if (savePrevPos != 0) prevPosRoughness[pixel] = float4(gPos[pixel].xyz, gRoughness[pixel]);
         tempColor[pixel] = color;
     }
 }

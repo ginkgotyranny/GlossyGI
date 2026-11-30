@@ -57,15 +57,13 @@ struct RayBatchBuffer
     bool needDiff = true;
     /// Compacted specular network I/O and specSrc (G-Buffer is gathered on demand).
     bool needSpec = true;
-    /// Diffuse and specular share one network-input buffer and one output buffer.
-    /// Specular rows start at 0 and diffuse rows follow the padded specular rows,
-    /// so the diffuse offset changes every frame (see diffRowOffset()). Only the
-    /// render batch uses this: diff + spec <= pixel count, so the pool needs
-    /// 128 B per pixel instead of 64 + 128 B. The same buffer is bound as both
-    /// RWStructuredBuffer<DiffNetInput> and <SpecNetInput>; Vulkan takes the
-    /// stride from the shader, D3D12 would need a ByteAddressBuffer instead.
-    bool sharedIO = false;
+    /// Render windows pack specular rows first, followed by aligned diffuse
+    /// rows. Vulkan takes the stride from each shader binding.
+    enum class IOLayout { Independent, RenderWindow, DiffuseRHS };
+    IOLayout ioLayout;
     uint32_t diffStride = 0;
+    uint32_t ioChunks = 1;
+    uint32_t ioCapacity() const { return 1 + (size - 1) / ioChunks; }
 
     /// G-buffer
     ref<Buffer> pos;
@@ -102,7 +100,8 @@ struct RayBatchBuffer
         bool needAll = true,
         bool needDiff = true,
         bool needSpec = true,
-        bool sharedIO = false
+        IOLayout ioLayout = IOLayout::Independent,
+        uint32_t ioChunks = 1
     )
         : pDevice(pDevice)
         , var(var)
@@ -112,7 +111,8 @@ struct RayBatchBuffer
         , needAll(needAll)
         , needDiff(needDiff)
         , needSpec(needSpec)
-        , sharedIO(sharedIO && needDiff && needSpec)
+        , ioLayout(ioLayout)
+        , ioChunks(ioChunks)
     {
         initBuffers();
     }
@@ -155,7 +155,7 @@ struct RayBatchBuffer
         {
             diffActive = pDevice->createStructuredBuffer(var["diffActive"], size, kBind, MemoryType::DeviceLocal, nullptr, false);
             diffIndex = pDevice->createStructuredBuffer(var["diffIndex"], size, kBind, MemoryType::DeviceLocal, nullptr, false);
-            if (!sharedIO)
+            if (ioLayout == IOLayout::Independent)
             {
                 diffInput = pDevice->createStructuredBuffer(var["diffInput"], size, kBindCuda, MemoryType::DeviceLocal, nullptr, false);
                 diffColor = pDevice->createStructuredBuffer(var["diffColor"], size, kBindCuda, MemoryType::DeviceLocal, nullptr, false);
@@ -167,22 +167,7 @@ struct RayBatchBuffer
             specSrc = pDevice->createStructuredBuffer(var["specSrc"], size, kBind, MemoryType::DeviceLocal, nullptr, false);
             specActive = pDevice->createStructuredBuffer(var["specActive"], size, kBind, MemoryType::DeviceLocal, nullptr, false);
             specIndex = pDevice->createStructuredBuffer(var["specIndex"], size, kBind, MemoryType::DeviceLocal, nullptr, false);
-            if (sharedIO)
-            {
-                // Worst case with diff + spec <= size and a diffuse row no wider than a
-                // specular row: size SpecNetInput rows, plus kModelBatchAlign rows for
-                // each of the two paddings and one more for rounding the diffuse start.
-                // The outputs are 16 B for both, so size + 2 * kModelBatchAlign rows.
-                const uint32_t inputRows = size + 2 * kModelBatchAlign + 1;
-                const uint32_t outputRows = size + 2 * kModelBatchAlign;
-                diffStride = (uint32_t)var["diffInput"].getType()->unwrapArray()->asResourceType()->getStructType()->getSlangTypeLayout()->getStride();
-                specInput = pDevice->createStructuredBuffer(var["specInput"], inputRows, kBindCuda, MemoryType::DeviceLocal, nullptr, false);
-                FALCOR_CHECK(diffStride <= specInput->getStructSize(), "Shared network I/O assumes DiffNetInput is not wider than SpecNetInput.");
-                specColor = pDevice->createStructuredBuffer(var["specColor"], outputRows, kBindCuda, MemoryType::DeviceLocal, nullptr, false);
-                diffInput = specInput;
-                diffColor = specColor;
-            }
-            else
+            if (ioLayout == IOLayout::Independent)
             {
                 specInput = pDevice->createStructuredBuffer(var["specInput"], size, kBindCuda, MemoryType::DeviceLocal, nullptr, false);
                 specColor = pDevice->createStructuredBuffer(var["specColor"], size, kBindCuda, MemoryType::DeviceLocal, nullptr, false);
@@ -191,6 +176,31 @@ struct RayBatchBuffer
 
         counts = pDevice->createBuffer(2 * sizeof(uint32_t), kBind, MemoryType::DeviceLocal, nullptr);
         countsReadback = pDevice->createBuffer(2 * sizeof(uint32_t), ResourceBindFlags::None, MemoryType::ReadBack, nullptr);
+    }
+
+    void shareWorkspaceWithRHS(RayBatchBuffer& rhs)
+    {
+        const auto kBindCuda = ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess | ResourceBindFlags::Shared;
+        // Both networks pad to a CUDA batch boundary. The diffuse input also
+        // starts at a whole diffuse row after the padded specular inputs.
+        FALCOR_CHECK(ioLayout == IOLayout::RenderWindow && rhs.ioLayout == IOLayout::DiffuseRHS && !rhs.needSpec,
+            "Only the diffuse-only RHS batch can borrow the render workspace.");
+        const uint32_t rhsRows = padUp(rhs.size, kModelBatchAlign);
+        const uint32_t outputRows = std::max(ioCapacity() + 2 * kModelBatchAlign, rhsRows);
+        diffStride = (uint32_t)var["diffInput"].getType()->unwrapArray()->asResourceType()->getStructType()->getSlangTypeLayout()->getStride();
+        const uint32_t specStride = (uint32_t)var["specInput"].getType()->unwrapArray()->asResourceType()->getStructType()->getSlangTypeLayout()->getStride();
+        FALCOR_CHECK(diffStride <= specStride, "Diffuse rows exceed the shared input stride.");
+        const uint32_t rhsInputRows = uint32_t((uint64_t(rhsRows) * diffStride + specStride - 1) / specStride);
+        const uint32_t inputRows = std::max(ioCapacity() + 2 * kModelBatchAlign + 1, rhsInputRows);
+        if (!specInput || specInput->getElementCount() < inputRows)
+            specInput = pDevice->createStructuredBuffer(var["specInput"], inputRows, kBindCuda, MemoryType::DeviceLocal, nullptr, false);
+        if (!specColor || specColor->getElementCount() < outputRows)
+            specColor = pDevice->createStructuredBuffer(var["specColor"], outputRows, kBindCuda, MemoryType::DeviceLocal, nullptr, false);
+        rhs.diffInput = specInput;
+        rhs.diffColor = specColor;
+        rhs.diffStride = diffStride;
+        diffInput = specInput;
+        diffColor = specColor;
     }
 
     /// Load diffSize/specSize from countsReadback. The caller must make sure the GPU
@@ -203,18 +213,16 @@ struct RayBatchBuffer
         countsReadback->unmap();
     }
 
-    /// First diffuse row in the shared output buffer (NetworkOutput rows). Needs
-    /// specSize, i.e. readCounts(); shaders that run before that use `counts`.
-    uint32_t diffOutputOffset() const { return sharedIO ? padUp(specSize, kModelBatchAlign) : 0; }
+    /// First diffuse output in a window, measured in NetworkOutput rows.
+    uint32_t diffOutputOffset(uint32_t specRows) const { return ioLayout == IOLayout::RenderWindow ? padUp(specRows, kModelBatchAlign) : 0; }
 
     /// First diffuse row in the shared input buffer (DiffNetInput rows): the end of
-    /// the padded specular rows, rounded up to a whole diffuse row. CompactPass
-    /// computes the same value on the GPU.
-    uint32_t diffInputOffset() const
+    /// the padded specular rows, rounded up to a whole diffuse row.
+    uint32_t diffInputOffset(uint32_t specRows) const
     {
-        if (!sharedIO)
+        if (ioLayout != IOLayout::RenderWindow)
             return 0;
-        const uint64_t specBytes = uint64_t(diffOutputOffset()) * specInput->getStructSize();
+        const uint64_t specBytes = uint64_t(diffOutputOffset(specRows)) * specInput->getStructSize();
         // Not named diffStride: MSVC (C4458, /WX) rejects a local hiding the member.
         const uint32_t rowStride = diffInputStride();
         return uint32_t((specBytes + rowStride - 1) / rowStride);
@@ -222,30 +230,34 @@ struct RayBatchBuffer
 
     /// Bytes per DiffNetInput row. With sharedIO the buffer was created for
     /// SpecNetInput, so this stride is taken from the shader reflection.
-    uint32_t diffInputStride() const { return sharedIO ? diffStride : diffInput->getStructSize(); }
+    uint32_t diffInputStride() const { return ioLayout != IOLayout::Independent ? diffStride : diffInput->getStructSize(); }
 
-    ModelIOPtrs getDiffPtrs()
+    ModelIOPtrs getDiffPtrs() { return getDiffPtrs(diffSize, specSize); }
+
+    ModelIOPtrs getDiffPtrs(uint32_t diffRows, uint32_t specRows)
     {
         if (!needDiff || !diffInput || !diffColor)
             return { nullptr, nullptr, 0 };
         uint8_t* input = (uint8_t*) diffInput->getCudaMemory()->getMappedData();
         float* output = (float*) diffColor->getCudaMemory()->getMappedData();
-        if (sharedIO)
+        if (ioLayout == IOLayout::RenderWindow)
         {
-            input += uint64_t(diffInputOffset()) * diffInputStride();
-            output += uint64_t(diffOutputOffset()) * (diffColor->getStructSize() / sizeof(float));
+            input += uint64_t(diffInputOffset(specRows)) * diffInputStride();
+            output += uint64_t(diffOutputOffset(specRows)) * (diffColor->getStructSize() / sizeof(float));
         }
-        return { (precision_t*) input, output, diffSize };
+        return { (precision_t*) input, output, diffRows };
     }
 
-    ModelIOPtrs getSpecPtrs()
+    ModelIOPtrs getSpecPtrs() { return getSpecPtrs(specSize); }
+
+    ModelIOPtrs getSpecPtrs(uint32_t specRows)
     {
         if (!needSpec || !specInput || !specColor)
             return { nullptr, nullptr, 0 };
         return {
             (precision_t*) specInput->getCudaMemory()->getMappedData(),
             (float*) specColor->getCudaMemory()->getMappedData(),
-            specSize
+            specRows
         };
     }
 };
@@ -317,13 +329,35 @@ public:
     const std::string& getDiagnostics() const { return mLastDiagnostics; }
 
     /// Explicit, synchronous readback of one glossy pixel; no work during normal rendering.
+    std::string getMemoryBreakdown() const;
+    ref<Buffer> getDiagnosticFixedDepthBuffer() const { return mpClusterMotionDepths; }
+    ref<Buffer> getDiagnosticFixedLockBuffer() const { return mpClusterLockState[mClusterHistoryWriteIdx]; }
+    bool getClusterFixedDirections() const { return mClusterFixedDirections; }
+    bool getCompactFixedDepths() const { return mCompactFixedDepths; }
+    void setCompactFixedDepths(bool enabled);
+    void setClusterFixedDirections(bool enabled);
+    void setReflectionParallax(bool enabled)
+    {
+        if (mReflectionParallax != enabled) clearHistory();
+        mReflectionParallax = enabled;
+    }
+    void setSmoothFixedTakeover(bool enabled)
+    {
+        if (mSmoothFixedTakeover != enabled) clearHistory();
+        mSmoothFixedTakeover = enabled;
+    }
+    std::string getClusterMode() const;
+    void setClusterMode(const std::string& name);
+    void setClusterTrackingMode(bool standalone, bool reprojection);
     std::string inspectRenderPixel(uint32_t x, uint32_t y);
     // Explicit readback/replay diagnostics; never used by normal execution.
-    ref<Buffer> getDiagnosticSpecInput() const { return mpRenderBatch ? mpRenderBatch->specInput : nullptr; }
+    ref<Buffer> getDiagnosticSpecInput();
     ref<Buffer> getDiagnosticSpecIndex() const { return mpRenderBatch ? mpRenderBatch->specIndex : nullptr; }
     ref<Buffer> getDiagnosticSpecActive() const { return mpRenderBatch ? mpRenderBatch->specActive : nullptr; }
     ref<Buffer> getDiagnosticClusterHistory() const { return mClusterHistoryValid ? mpClusterHistory[mClusterHistoryWriteIdx] : nullptr; }
     std::vector<float> inferDiagnosticSpecInputs(const std::vector<uint8_t>& inputs);
+    void setBrightReflectionRecovery(bool enabled) { mBrightReflectionRecovery = enabled; }
+    void setDiagnosticForceShortHistory(bool enabled) { mDiagnosticForceShortHistory = enabled; }
     /// Render-only weight correction toggle for paired camera-motion diagnostics.
     void setDiagnosticMotionFarWeights(bool enabled) { mLimitMotionFarWeight = enabled; }
     /// Frozen-model ablations. Changes render settings only; never recreates or trains the model.
@@ -407,12 +441,20 @@ public:
         if (mDiagnosticVCDImmediateUnlock != enabled) clearHistory();
         mDiagnosticVCDImmediateUnlock = enabled;
     }
+    void setVCDAction(uint32_t action)
+    {
+        FALCOR_CHECK(action >= NCR_VCD_CLEAR && action <= NCR_VCD_ADJUST_THRESHOLDS, "VCD action must be 1..4.");
+        mVCDAdjustThresholds = action == NCR_VCD_ADJUST_THRESHOLDS;
+        mVCDShorten = action == NCR_VCD_SHORTEN;
+        mVCDUnlock = action == NCR_VCD_UNLOCK;
+        mVCDClear = action == NCR_VCD_CLEAR;
+    }
     void setVCDRecovery(bool enabled, float threshold, float unlockRate, uint32_t frames)
     {
         FALCOR_CHECK(threshold >= 0.05f && threshold <= 8.f, "VCD recovery gate must be 0.05..8.");
         FALCOR_CHECK(unlockRate >= 0.01f && unlockRate <= 1.f, "VCD recovery unlock rate must be 0.01..1.");
         FALCOR_CHECK(frames >= 1u && frames <= 1024u, "VCD recovery frames must be 1..1024.");
-        mEnableVCDRecovery = enabled;
+        setVCDAction(enabled ? NCR_VCD_ADJUST_THRESHOLDS : NCR_VCD_CLEAR);
         mVCDRecoveryThreshold = threshold;
         mVCDRecoveryUnlockRate = unlockRate;
         mVCDRecoveryFrames = frames;
@@ -448,12 +490,19 @@ public:
 
 
 private:
-    void render(RenderContext* pRenderContext, const RenderData& renderData);
-    void train(RenderContext* pRenderContext, const RenderData& renderData);
+    void render(RenderContext* pRenderContext, const RenderData& renderData, bool pendingUpdate);
+    void train(RenderContext* pRenderContext, const RenderData& renderData, bool deferUpdate);
     // Screen rendering passes
+    void replayDiagnosticSpecRows(RayBatchBuffer& output, uint32_t begin, uint32_t count);
+    void prepareRenderCounts(RenderContext* pRenderContext, const RenderData& renderData);
     void firstSmoothPass(RenderContext* pRenderContext, const RenderData& renderData);
-    void compactPass(RenderContext* pRenderContext, const RenderData& renderData);
-    void resolvePass(RenderContext* pRenderContext, const RenderData& renderData);
+    struct RenderIOWindow
+    {
+        uint32_t specBegin, specCount, diffBegin, diffCount;
+        bool first() const { return specBegin == 0 && diffBegin == 0; }
+    };
+    void compactPass(RenderContext* pRenderContext, const RenderData& renderData, const RenderIOWindow& window);
+    void resolvePass(RenderContext* pRenderContext, const RenderData& renderData, const RenderIOWindow& window);
     void postFilterPass(RenderContext* pRenderContext, const RenderData& renderData);
     void dispatchPostFilters(RenderContext* pRenderContext, bool isolatedHighlight, uint32_t placement = 3, float minExcess = 0.1f, bool requireQuietRing = false);
     // Ray-batch rendering passes
@@ -470,7 +519,6 @@ private:
     void readBatchCountsAfterSync(RenderContext* pRenderContext, std::shared_ptr<RayBatchBuffer> pRayBatch);
     void resolveBatch(RenderContext* pRenderContext, std::shared_ptr<RayBatchBuffer> pRayBatch);
     // Common rendering passes
-    void coneTrace(RenderContext* pRenderContext, const RenderData& renderData, std::shared_ptr<RayBatchBuffer> pRayBatch);
     void coneTraceBatch(RenderContext* pRenderContext, std::shared_ptr<RayBatchBuffer> pRayBatch, const RenderData& renderData, uint32_t sampleFrame = UINT32_MAX);
     void specPrimaryPass(RenderContext* pRenderContext, std::shared_ptr<RayBatchBuffer> pRayBatch, const RenderData& renderData);
     /// What the OpenHarmony port replays on the phone (BakeExport.cpp). With the environment variable
@@ -495,7 +543,7 @@ private:
     void clusterReuse(RenderContext* pRenderContext, const RenderData& renderData);
     void clusterReprojectPass(RenderContext* pRenderContext, const RenderData& renderData);
     void coneTraceScreenPass(RenderContext* pRenderContext, const RenderData& renderData);
-    void clusterSpatialReusePass(RenderContext* pRenderContext, const RenderData& renderData);
+    void clusterSpatialReusePass(RenderContext* pRenderContext, const RenderData& renderData, const RenderIOWindow& window);
     void savePrevGBuffer(RenderContext* pRenderContext, const RenderData& renderData);
     bool useClusterReuse() const;
 
@@ -584,7 +632,11 @@ private:
     bool mDiagnosticSpatialReuseLegacy = false;
     static constexpr uint32_t kMotionFarWeightFadeFrames = 4;
     uint32_t mMotionFarWeightFrames = 0;
+    bool mPreviousViewChanged = false;
+    bool mViewJustStopped = false;
     bool mLimitMotionFarWeight = true;
+    bool mDiagnosticForceShortHistory = false;
+    bool mBrightReflectionRecovery = false;
     bool mEnableClusterFastRebuild = true;
     bool mConserveClusterMergeCounts = true;
     bool mEnableFarModeValidation = true;
@@ -596,6 +648,7 @@ private:
     std::string mProbeMetadata = "{}";
     std::shared_ptr<RayBatchBuffer> mpDiagnosticLHS, mpDiagnosticRHS;
     bool mTrainingPaused = false;
+    bool mMergeTrainRenderSync = true;
     uint64_t mTrainingBatchCount = 0;
     float mTrainHeat = 1.f;
     uint32_t mTrainHoldLeft = NCR_TRAIN_INITIAL_HOT_FRAMES;
@@ -609,18 +662,10 @@ private:
     uint32_t mTrainHeatLogInterval = 30;
     uint32_t mTrainHeatLogFramesLeft = 0;
     uint32_t mTrainHeatLogEvents = 0;
-    /// SampleRHS::maxGlossyBounces: glossy RHS hits continue along a BSDF sample (with
-    /// NEE at each) up to this many times before the diffuse network is queried.
-    /// With 0 the diffuse network must also represent glossy, view-dependent radiance;
-    /// in living-room-2 it then collapses after ~1000 frames (LR 5e-3) to a state ~40%
-    /// too dark that it never leaves. Cost over 0: +0.2-0.4 ms/frame with 2, +0.4-0.8
-    /// with 4; 4 gains ~0.1 dB mean, +1.1 dB on living-room-2.
-    uint32_t mRhsGlossyBounces = 2;
-    /// Train the diffuse network on glossy LHS samples as well. Only needed when glossy
-    /// RHS hits query it (mRhsGlossyBounces = 0); training it on glossy targets is
-    /// itself what makes it collapse. When off, an RHS path still on a glossy surface
-    /// after mRhsGlossyBounces ends there instead of querying the untrained network.
-    bool mDiffTrainOnGlossy = false;
+    /// Extra non-delta glossy scatters on RHS training paths before the fallback.
+    uint32_t mRhsGlossyBounces = 0;
+    /// Include glossy LHS samples in diffuse training and allow glossy RHS fallback queries.
+    bool mDiffTrainOnGlossy = true;
     /// RandomSmooth gives a training sample a random direction instead of the direction the path
     /// arrived with. Off: every sample is shaded from the side it was reached from (`randomTrainDir`).
     bool mRandomTrainDir = true;
@@ -631,7 +676,28 @@ private:
     bool mEnableClusterSpatialReuse = true;
     /// Detect changed reflected geometry by sharing the baseline ray when locked.
     bool mEnableClusterVisibilityCheck = true;
-    bool mEnableVCDRecovery = true;
+    bool mVCDAdjustThresholds = true;
+    bool mVCDShorten = false;
+    bool mReflectionParallax = true;
+    bool mSmoothFixedTakeover = true;
+    void renderClusterReuseUI(Gui::Widgets& group);
+    bool mStandaloneFDCT = false;
+    bool mClusterReprojection = true;
+    bool usesFixedDepths() const { return mStandaloneFDCT || mClusterFixedDirections; }
+    bool mClusterFixedDirections = true;
+    bool mCompactFixedDepths = true;
+    float mFixedDepthScale = 0.f;
+    ref<Buffer> mpPreviousFixedDepths;
+    ref<Buffer> mpClusterMotionDepths;
+    bool mVCDUnlock = false;
+    bool mVCDClear = false;
+    uint32_t immediateVCDAction() const
+    {
+        if (mVCDClear) return NCR_VCD_CLEAR;
+        if (mVCDUnlock) return NCR_VCD_UNLOCK;
+        if (mVCDShorten) return NCR_VCD_SHORTEN;
+        return mVCDAdjustThresholds ? NCR_VCD_ADJUST_THRESHOLDS : 0u;
+    }
     bool mDiagnosticVCDImmediateUnlock = false;
     float mVCDRecoveryThreshold = 0.1f;
     float mVCDRecoveryUnlockRate = 0.1f;
@@ -726,6 +792,9 @@ private:
     uint2 mFixedOutputSize = {512, 512};
 
     // Resources
+    uint32_t mRenderIOChunks = 0; // Zero selects the mode default until explicitly overridden.
+    uint32_t renderIOChunks() const { return mRenderIOChunks ? mRenderIOChunks : (usesFixedDepths() ? 2u : 1u); }
+    bool mFullDiagnosticIO = false;
     std::shared_ptr<RayBatchBuffer> mpRenderBatch;
     std::shared_ptr<RayBatchBuffer> mpTrainLHSBatch;
     std::shared_ptr<RayBatchBuffer> mpTrainRHSBatch;
@@ -750,7 +819,7 @@ private:
     ref<Texture> mpPrevPos;
     ref<Texture> mpPrevDir;
     ref<Texture> mpPrevNormal;
-    ref<Texture> mpPrevRoughness;
+
     ref<Buffer> mpPrevSpecActive;
 
     // Scene & Compute Passes

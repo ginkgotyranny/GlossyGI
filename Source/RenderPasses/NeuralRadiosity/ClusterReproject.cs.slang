@@ -51,7 +51,6 @@ RWTexture2D<float4> gPrimaryPos;
 Texture2D<float4> gPrevPos;
 Texture2D<float4> gPrevDir;
 Texture2D<float4> gPrevNormal;
-Texture2D<float> gPrevRoughness;
 StructuredBuffer<uint> prevSpecActive;
 
 // Specular activity mask (current frame).
@@ -64,6 +63,8 @@ RWStructuredBuffer<SpecClusterHistory> clusterHistoryOut;
 // screen pixel cannot inherit the previous occupant's detector evidence.
 StructuredBuffer<uint> clusterLockStateIn;
 RWStructuredBuffer<uint> clusterLockStateOut;
+StructuredBuffer<uint> depthsIn;
+RWStructuredBuffer<uint> depthsOut;
 StructuredBuffer<uint> vcdRecoveryIn;
 RWStructuredBuffer<uint> vcdRecoveryOut;
 
@@ -87,6 +88,7 @@ struct ClusterReproject
 
     /// 0 on the first frame after a clear: nothing to reproject from.
     uint historyValid = 0;
+    uint standalone, reproject, depthWords, reflectionParallax;
 
     /// Scene-scale epsilon, guards the residual denominators.
     float epsScene = 1e-4f;
@@ -100,6 +102,8 @@ struct ClusterReproject
     float motionDrift = 0.002f;
     /// Observation cap while moving: the mixture only remembers ~this many samples.
     float motionMemory = 4.f;
+    uint forceShortHistory = 0;
+    uint startFixedOnStop = 0;
 
     /** True when the camera moved since the previous frame. A still camera gives
         bit-identical matrices. Per-pixel drift alone is not enough: on a rough
@@ -137,14 +141,54 @@ struct ClusterReproject
         return all(prevPixel >= int2(0, 0)) && all(prevPixel < int2(frameDim));
     }
 
+    // A locally planar glossy receiver sees a virtual image behind the surface.
+    // Project its dominant reflected depth to get reflection motion, rather
+    // than pinning all observations to the receiver's surface motion.
+    uint reflectedBank(uint2 pixel, uint surfaceIdx, float3 pos, float3 normal,
+        float3 incident, float roughness, float tolerance)
+    {
+        ClusterSet modes = unpackClusterSet(clusterHistoryOut[surfaceIdx]);
+        uint dominant = 0u;
+        for (uint k = 1; k < kClusterCount; ++k)
+            if (modes.w[k] > modes.w[dominant]) dominant = k;
+        if (modes.w[dominant] <= 0.f) return surfaceIdx;
+        int2 donorPixel;
+        if (!reprojectPixel(pixel, pos + incident * modes.t[dominant], donorPixel)) return surfaceIdx;
+        uint donor = donorPixel.y * frameDim.x + donorPixel.x;
+        if (donor == surfaceIdx || prevSpecActive[donor] == 0u || (clusterLockStateIn[donor] & 63u) != 32u)
+            return surfaceIdx;
+        float3 oldNormal = normalize(gPrevNormal[donorPixel].xyz);
+        float3 offset = gPrevPos[donorPixel].xyz - pos;
+        if (dot(oldNormal, normal) < 0.999f || abs(dot(offset, normal)) > tolerance ||
+            abs(gPrevPos[donorPixel].w - roughness) > 0.01f ||
+            dot(normalize(reflect(gPrevDir[donorPixel].xyz, oldNormal)), reflect(incident, normal)) < 0.995f)
+            return surfaceIdx;
+        return donor;
+    }
+
     void execute(const uint2 pixel)
     {
         if (any(pixel >= frameDim)) return;
         const uint pixIdx = pixel.y * frameDim.x + pixel.x;
 
+        if (reproject == 0u)
+        {
+            // Screen-space baseline. Invalidate inactive pixels before they can re-enter.
+            if (historyValid == 0u || specActive[pixIdx] == 0u)
+            {
+                clusterLockStateOut[pixIdx] = 0u;
+                if (standalone == 0u)
+                {
+                    clusterHistoryOut[pixIdx] = packClusterSet(emptyClusterSet());
+                    vcdRecoveryOut[pixIdx] = 0u;
+                }
+            }
+            return;
+        }
         ClusterSet cs = emptyClusterSet();
         uint lockStateOut = 0;
         uint recovery = 0;
+        bool stationary = false;
         bool anyKept = false;
         float droppedWeight = 0.f;
         float driftSum = 0.f;
@@ -174,7 +218,7 @@ struct ClusterReproject
                     const float3 posPrev = gPrevPos[prevPixel].xyz;
                     const float3 normalPrev = normalize(gPrevNormal[prevPixel].xyz);
                     const float3 reflectPrev = normalize(reflect(gPrevDir[prevPixel].xyz, normalPrev));
-                    const float roughnessPrev = gPrevRoughness[prevPixel];
+                    const float roughnessPrev = gPrevPos[prevPixel].w;
 
                     const float camDist = length(posCur - gScene.camera.getPosition());
                     const float posTolerance = posThresholdRel * camDist + epsScene;
@@ -186,6 +230,24 @@ struct ClusterReproject
 
                     if (accept)
                     {
+                        if (standalone != 0u)
+                        {
+                            // Distances are observations along the previous cone. Reject large
+                            // direction changes instead of importing them into an unrelated cone.
+                            uint donor = prevIdx;
+                            if (reflectionParallax != 0u && cameraMoved() && length(primary.xyz - posCur) <= epsScene)
+                                donor = reflectedBank(pixel, prevIdx, posCur, normalCur, normalize(gDir[pixel].xyz),
+                                    roughnessCur, max(epsScene, camDist / frameDim.y));
+                            uint meta = dot(reflectPrev, reflectCur) >= 0.995f ? clusterLockStateIn[donor] : 0u;
+                            if (meta != 0u)
+                                for (uint j = 0; j < depthWords; ++j)
+                                    depthsOut[pixIdx * depthWords + j] = depthsIn[donor * depthWords + j];
+                            clusterLockStateOut[pixIdx] = meta;
+                            return;
+                        }
+                        stationary = !cameraMoved() && all(prevPixel == pixel) &&
+                            length(posPrev - posCur) <= epsScene && dot(normalPrev, normalCur) >= 0.99999f &&
+                            dot(reflectPrev, reflectCur) >= 0.99999f && abs(roughnessPrev - roughnessCur) <= 1e-5f;
                         const ClusterSet prev = unpackClusterSet(clusterHistoryIn[prevIdx]);
 
                         [unroll]
@@ -216,26 +278,24 @@ struct ClusterReproject
                         // Cone-fail of every mode empties the pixel (n_obs = 0),
                         // which is the immediate unlock. Only carry the detector
                         // state when the mixture itself survived.
-                        if (anyKept)
+                        ClusterLockState lockState = unpackClusterLockState(clusterLockStateIn[prevIdx]);
+                        // A stationary all-miss bank is valid evidence and must see returning geometry.
+                        if (anyKept || (stationary && isFixedDirectionState(lockState.visibilityDepth)))
                         {
-                            ClusterLockState lockState = unpackClusterLockState(clusterLockStateIn[prevIdx]);
                             // The visibility probe is tied to a screen pixel and
                             // its ray frame. Do not compare different probe rays
                             // across camera motion, reprojection, or moving surfaces.
-                            if (cameraMoved() || any(prevPixel != pixel) ||
-                                length(posPrev - posCur) > epsScene ||
-                                dot(normalPrev, normalCur) < 0.99999f ||
-                                dot(reflectPrev, reflectCur) < 0.99999f ||
-                                abs(roughnessPrev - roughnessCur) > 1e-5f)
-                                if (lockState.visibilityDepth != kVisibilityResetPending) lockState.visibilityDepth = 0;
-                            // The recovery timer belongs only to this stationary primary surface.
-                            if (!cameraMoved() && all(prevPixel == pixel) &&
-                                length(posPrev - posCur) <= epsScene && dot(normalPrev, normalCur) >= 0.99999f &&
-                                dot(reflectPrev, reflectCur) >= 0.99999f && abs(roughnessPrev - roughnessCur) <= 1e-5f)
+                            if (!stationary && lockState.visibilityDepth != kVisibilityResetPending) lockState.visibilityDepth = 0;
+                            // Only a confirmed stationary receiver may skip the second
+                            // lock warmup when the camera has just stopped.
+                            if (stationary && startFixedOnStop != 0u && (lockState.visibilityDepth == 0u || isVisibilityReference(lockState.visibilityDepth)))
+                                lockState.visibilityDepth = kStartFixedOnStop;
+                            if (stationary)
                                 recovery = vcdRecoveryIn[prevIdx];
                             const float frameDrift = keptWeight > 0.f ? driftSum / keptWeight : 0.f;
                             lockState.drift += frameDrift;
-                            if (cameraMoved() || frameDrift > motionDrift) capClusterObservations(cs, motionMemory);
+                            if (forceShortHistory != 0 || cameraMoved() || frameDrift > motionDrift)
+                                capClusterObservations(cs, motionMemory);
                             const uint seed = pixIdx * 2u + frameCount * 0x9E3779B9u;
                             lockStateOut = packClusterLockState(lockState, hashUniform(seed), hashUniform(seed + 1u));
                             if (droppedWeight >= kConeDropUnlockWeight) unlockClusterSet(cs);
@@ -245,6 +305,7 @@ struct ClusterReproject
             }
         }
 
+        if (standalone != 0u) { clusterLockStateOut[pixIdx] = 0u; return; }
         clusterHistoryOut[pixIdx] = packClusterSet(cs);
         clusterLockStateOut[pixIdx] = lockStateOut;
         vcdRecoveryOut[pixIdx] = recovery;

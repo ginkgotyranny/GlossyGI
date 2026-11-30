@@ -471,6 +471,7 @@ NRModel::~NRModel() {
     mpSpecNetOpt.reset();
     mpLoss.reset();
 
+    if (mWeightsReady) CUDA_CHECK_THROW(cudaEventDestroy(mWeightsReady));
     if (mTrainStream) {
         CUDA_CHECK_THROW(cudaStreamDestroy(mTrainStream));
     }
@@ -581,6 +582,14 @@ void NRModel::inference(ModelIOPtrs diffPtrs, ModelIOPtrs specPtrs) {
         gDump.inferenceDone = true;
         fmt::print("NRModel: wrote a render inference to {}\n", gDump.dir);
     }
+}
+
+void NRModel::trainThenSignalInference(ModelIOPtrs diffPtrs, ModelIOPtrs specPtrs)
+{
+    if (!mWeightsReady) CUDA_CHECK_THROW(cudaEventCreateWithFlags(&mWeightsReady, cudaEventDisableTiming));
+    train(diffPtrs, specPtrs);
+    CUDA_CHECK_THROW(cudaEventRecord(mWeightsReady, mTrainStream));
+    CUDA_CHECK_THROW(cudaStreamWaitEvent(mInferenceStream, mWeightsReady, 0));
 }
 
 void NRModel::train(ModelIOPtrs diffPtrs, ModelIOPtrs specPtrs) {

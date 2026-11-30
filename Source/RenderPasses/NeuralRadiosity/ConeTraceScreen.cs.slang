@@ -15,6 +15,7 @@ import RayTraceHelper;
 import NetworkParams;
 import ClusterHistory;
 
+#include "NCRConfig.h"
 #include "Utils/Math/MathConstants.slangh"
 
 #ifndef USE_ALPHA_TEST
@@ -49,8 +50,15 @@ RWStructuredBuffer<SpecClusterHistory> clusterHistory;
 RWStructuredBuffer<uint> clusterLockState;
 RWStructuredBuffer<uint> farValidationStats;
 RWStructuredBuffer<uint> frequencyCounts;
+#if CLUSTER_FIXED_RAYS
+RWStructuredBuffer<SpecClusterHistory> partialFit;
+RWStructuredBuffer<uint> motionDepths;
+#endif
 RWStructuredBuffer<uint> vcdRecovery;
-
+Texture2D<float4> previousColor;
+StructuredBuffer<uint> previousLockState;
+Texture2D<float4> previousPos;
+Texture2D<float4> previousNormal;
 
 struct ConeTraceScreen
 {
@@ -89,26 +97,65 @@ struct ConeTraceScreen
     /// Share the locked baseline with repeated-depth detection.
     uint enableVisibilityCheck = 1;
     uint enableFarModeValidation = 1;
+    uint standalone;
     uint enableRayBudget = 1;
     // Preserve counts during fixed-camera accumulation. Motion uses truncated
     // pseudo-counts; retain that policy until separately validated.
     uint conserveMergeCounts = 1;
+#if CLUSTER_FIXED_RAYS
+    uint smoothTakeover;
+    uint allowFixedTracking = 1;
+#if COMPACT_FIXED_DEPTHS
+    float fixedDepthScale;
+    uint encodeFixedDepth(float t)
+    {
+        // 0 is a miss; code 1 is a positive half-bin near the origin.
+        return min(4095u, 1u + uint(round(512.f * log2(1.f + t / fixedDepthScale))));
+    }
+    float decodeFixedDepth(uint code)
+    {
+        if (code == 0u) return 0.f;
+        return fixedDepthScale * (exp2(max(0.25f, float(code - 1u)) / 512.f) - 1.f);
+    }
+    uint loadFixedCode(uint idx, uint lane)
+    {
+        uint block = idx * 12u + (lane >> 3) * 3u;
+        uint low = motionDepths[block + ((lane >> 2) & 1u)];
+        uint high = motionDepths[block + 2u];
+        return ((low >> ((lane & 3u) * 8u)) & 255u) | (((high >> ((lane & 7u) * 4u)) & 15u) << 8u);
+    }
+    void storeFixedCode(uint idx, uint lane, uint code)
+    {
+        uint block = idx * 12u + (lane >> 3) * 3u;
+        uint low = block + ((lane >> 2) & 1u);
+        uint shift = (lane & 3u) * 8u;
+        motionDepths[low] = (motionDepths[low] & ~(255u << shift)) | ((code & 255u) << shift);
+        shift = (lane & 7u) * 4u;
+        motionDepths[block + 2u] = (motionDepths[block + 2u] & ~(15u << shift)) | ((code >> 8u) << shift);
+    }
+#endif
+#endif
     uint enableFastRebuild = 1;
-    uint enableVCDRecovery = 1;
+    uint adjustVCDThresholds = 1;
+    uint vcdAction = NCR_VCD_ADJUST_THRESHOLDS;
+    float motionMemory = 4.f;
     uint diagnosticVCDImmediateUnlock = 0; // Frozen-model comparison with the previous implementation.
     float recoveryThreshold = 0.1f;
     float recoveryUnlockRate = 0.1f;
     uint recoveryFrames = 64;
+    static const uint kAdaptationFrames = 20u;
     uint visibilityResetSamples = 0; // Independent fresh batch after a confirmed VCD reset.
     uint checkFrequency = 0;
+    uint checkBrightReflections = 0;
+    uint shareLightLoss = 0;
     uint gradualFrequencyUpdate = 1;
     uint diagnosticEagerFrequencySurvey = 0; // Reproduce the old biased survey only in frozen-model comparisons.
     static const uint kSurveyUpdating = 0xfffbu;
     static const uint kAdapting = 0xfffau;
+    static const uint kObservedLightLoss = 0xfff8u; // Published for one frame, only by a direct observation.
     uint frequencySurveyFrame = 0;
     // Reserved fp16 NaN, distinct from the legacy pending reset and miss.
     static const uint kFrequencyResetPending = 0xfffcu;
-    static const uint kFrequencyRebuild = 0xfffdu;
     uint visibilityFrame = 0;
     uint visibilityFrameAdvanced = 1;
 
@@ -117,9 +164,12 @@ struct ConeTraceScreen
         return saturate(float(vcdRecovery[pixelIndex]) / float(max(recoveryFrames, 1u)));
     }
 
-    /** Trace one GGX importance sampled reflection ray, return its hit distance. */
-    bool traceDepthSample(const ShadingData sd, const IMaterialInstance mi, inout SampleGenerator sg, out float rayT, inout uint tracedRays)
+    /** Trace a GGX sample. Locked-pixel detection can also inspect source radiance at the same hit. */
+    bool traceDepthSample(
+        const ShadingData sd, const IMaterialInstance mi, inout SampleGenerator sg,
+        out float rayT, inout uint tracedRays, bool measureLight, out float luminance)
     {
+        luminance = 0.f;
         rayT = 0.f;
 
         BSDFSample result = {};
@@ -139,7 +189,32 @@ struct ConeTraceScreen
 
         ++tracedRays;
         HitInfo nextHit = sceneRayQuery.traceRay(ray, rayT, kRayFlags);
+        if (measureLight)
+        {
+            float3 radiance = 0.f;
+            if (nextHit.isValid())
+            {
+                uint materialID = gScene.getMaterialID(nextHit.getInstanceID());
+                if (gScene.materials.getMaterialHeader(materialID).isEmissive())
+                {
+                    ShadingData lightSD = loadShadingData(nextHit, ray.origin, ray.dir);
+                    let lightMI = gScene.materials.getMaterialInstance(lightSD, ExplicitLodTextureSampler(0.f),
+                        getMaterialInstanceHints(nextHit, false, kAdjustShadingNormals));
+                    radiance = lightMI.getProperties(lightSD).emission;
+                }
+            }
+#if USE_ENV_LIGHT
+            else radiance = gScene.envMap.eval(ray.dir);
+#endif
+            luminance = dot(radiance, float3(0.2126f, 0.7152f, 0.0722f));
+        }
         return nextHit.isValid();
+    }
+
+    bool traceDepthSample(const ShadingData sd, const IMaterialInstance mi, inout SampleGenerator sg, out float rayT, inout uint tracedRays)
+    {
+        float unused;
+        return traceDepthSample(sd, mi, sg, rayT, tracedRays, false, unused);
     }
 
     bool accumulateRay(
@@ -339,6 +414,159 @@ struct ConeTraceScreen
             maxCount, weakWeight, sigmaPriorScale, conserveMergeCounts != 0);
     }
 
+    // Read only direct observations from the previous frame. Borrowed evidence
+    // never propagates beyond this ring on the same stationary surface.
+    bool neighboringLightLoss(uint2 pixel, float3 pos, float3 normal)
+    {
+        if (dot(previousColor[pixel].rgb, float3(0.2126f, 0.7152f, 0.0722f)) <= 1.f) return false;
+        float radius = max(epsScene, 8.f * length(pos - gScene.camera.getPosition()) / float(frameDim.y));
+        for (int y = -2; y <= 2; y += 2)
+        {
+            for (int x = -2; x <= 2; x += 2)
+            {
+                int2 tap = int2(pixel) + int2(x, y);
+                if ((x == 0 && y == 0) || any(tap < 0) || any(tap >= int2(frameDim))) continue;
+                if ((previousLockState[tap.y * frameDim.x + tap.x] >> 16) != kObservedLightLoss) continue;
+                if (length(previousPos[tap].xyz - pos) <= radius &&
+                    dot(previousNormal[tap].xyz, normal) > 0.99f &&
+                    abs(previousPos[tap].w - gRoughness[pixel]) < 0.01f) return true;
+            }
+        }
+        return false;
+    }
+
+    void reduceVCDHistory(inout ClusterSet cs, inout ClusterLockState state)
+    {
+        if (vcdAction == NCR_VCD_SHORTEN) capClusterObservations(cs, motionMemory);
+        else unlockClusterSet(cs);
+        state = emptyClusterLockState();
+    }
+
+#if CLUSTER_FIXED_RAYS
+    // Lloyd's algorithm with the stage-three min/max initialization. Misses
+    // stay in the weight denominator but never participate in depth moments.
+    ClusterSet fitFixedDepths(uint idx, uint sampleCount = 32u, uint firstLane = 0u)
+    {
+        float depths[32];
+        float lo = 1e30f, hi = 0.f;
+        [unroll]
+        for (uint j = 0; j < 16u; ++j)
+        {
+#if COMPACT_FIXED_DEPTHS
+            float2 pair = float2(decodeFixedDepth(loadFixedCode(idx, 2u*j)), decodeFixedDepth(loadFixedCode(idx, 2u*j+1u)));
+#else
+            float2 pair = unpackHalf2(motionDepths[idx * 16u + j]);
+#endif
+            if (((2u*j - firstLane) & 31u) >= sampleCount) pair.x = 0.f;
+            if (((2u*j+1u - firstLane) & 31u) >= sampleCount) pair.y = 0.f;
+            depths[2u*j] = pair.x;
+            depths[2u*j+1u] = pair.y;
+            lo = min(lo, min(pair.x > 0.f ? pair.x : 1e30f, pair.y > 0.f ? pair.y : 1e30f));
+            hi = max(hi, max(pair.x, pair.y));
+        }
+        ClusterSet cs = emptyClusterSet();
+        if (hi == 0.f) return cs;
+        float4 means = lerp(lo, hi, float4(0.f, 1.f/3.f, 2.f/3.f, 1.f));
+        [loop]
+        for (uint iter = 0; iter < 3u; ++iter)
+        {
+            float4 n = 0.f, sum = 0.f, sum2 = 0.f;
+            [unroll]
+            for (uint j = 0; j < 32u; ++j)
+            {
+                float t = depths[j];
+                if (t <= 0.f) continue;
+                float4 dist = abs(means - t);
+                uint k = dist.y < dist.x ? 1u : 0u;
+                if (dist.z < dist[k]) k = 2u;
+                if (dist.w < dist[k]) k = 3u;
+                float delta = t - means[k];
+                n[k] += 1.f;
+                sum[k] += delta;
+                sum2[k] += delta * delta;
+            }
+            float4 delta = sum / max(n, 1.f);
+            // The reference initializes an empty Lloyd cell to zero on every iteration.
+            [unroll]
+            for (uint k = 0; k < kClusterCount; ++k)
+                means[k] = n[k] > 0.f ? means[k] + delta[k] : 0.f;
+            if (iter == 2u)
+            {
+                float4 sigma = sqrt(max(0.f, sum2 / max(1.f, n) - delta * delta));
+                [unroll]
+                for (uint k = 0; k < kClusterCount; ++k)
+                {
+                    if (n[k] == 0.f) continue;
+                    cs.t[k] = means[k];
+                    cs.sigma[k] = sigma[k];
+                    cs.w[k] = n[k] / float(sampleCount);
+                    cs.n[k] = max(1.f, ceil(cs.w[k] * lockCount));
+                }
+            }
+        }
+        return cs;
+    }
+
+    void updateFixedDirectionHistory(uint2 pixel, inout ClusterSet cs, inout ClusterLockState state,
+        const ShadingData sd, const IMaterialInstance mi, float tanLobe, inout uint tracedRays)
+    {
+        uint idx = pixel.y * frameDim.x + pixel.x;
+        bool fitted = state.visibilityDepth == kFixedDirectionFitted;
+        bool priming = !fitted;
+        bool existing = isFixedDirectionState(state.visibilityDepth);
+        uint cursor = existing ? frequencyCounts[idx] & 31u : 0u;
+        uint phase = (idx * 0x9e3779b9u) >> 27;
+        uint lane = (cursor + phase) & 31u;
+        // Identical to traceRandomDepth for the 32-ray screen-space KMeans path.
+        SampleGenerator sg = SampleGenerator(uint2(pixel.x, pixel.y * 32u + lane), 0u);
+        float t;
+        bool hit = traceDepthSample(sd, mi, sg, t, tracedRays);
+#if COMPACT_FIXED_DEPTHS
+        uint sample = hit ? encodeFixedDepth(t) : 0u;
+        uint previous = priming ? 0u : loadFixedCode(idx, lane);
+        float oldDepth = decodeFixedDepth(previous);
+        bool changed = (previous == 0u) != !hit ||
+            (sample != previous && abs(oldDepth - t) > max(2.f * epsScene, 0.002f * oldDepth));
+        if (priming || changed) storeFixedCode(idx, lane, sample);
+#else
+        uint sample = hit ? f32tof16(clamp(t, 6.103515625e-5f, 65504.f)) : 0u;
+        uint shift = (lane & 1u) * 16u;
+        uint address = idx * 16u + (lane >> 1u);
+        bool otherLaneInitialized = ((uint(lane ^ 1u) - phase) & 31u) < cursor;
+        uint pair = !priming || otherLaneInitialized ? motionDepths[address] : 0u;
+        uint previous = (pair >> shift) & 0xffffu;
+        float oldDepth = f16tof32(previous);
+        bool changed = (previous == 0u) != (sample == 0u) ||
+            abs(oldDepth - f16tof32(sample)) > max(2.f * epsScene, 0.002f * oldDepth);
+        if (priming || changed)
+            motionDepths[address] = (pair & ~(0xffffu << shift)) | (sample << shift);
+#endif
+        if (priming && cursor < 31u)
+        {
+            integrateClusterSample(cs, hit, t, tanLobe, epsScene, assignThreshold, maxCount, weakWeight,
+                sigmaPriorScale, conserveMergeCounts != 0u);
+            if (smoothTakeover != 0u)
+            {
+                ClusterSet partial = fitFixedDepths(idx, cursor + 1u, phase);
+                // Display-only scratch: n[0] carries the number of initialized samples.
+                partial.n[0] = float(cursor + 1u);
+                partialFit[idx] = packClusterSet(partial);
+            }
+        }
+        bool full = !priming || cursor == 31u;
+        if (full && (priming || changed))
+        {
+            cs = fitFixedDepths(idx);
+            fitted = true;
+            InterlockedAdd(farValidationStats[16], 1u);
+            if (!priming && adjustVCDThresholds != 0u) vcdRecovery[idx] = recoveryFrames + 1u;
+        }
+        frequencyCounts[idx] = (cursor + 1u) & 31u;
+        state = emptyClusterLockState();
+        state.visibilityDepth = fitted ? kFixedDirectionFitted : kFixedDirectionPriming;
+    }
+#endif
+
     void updateBudgetedHistory(
         inout ClusterSet cs, inout ClusterLockState state,
         const ShadingData sd, const IMaterialInstance mi, inout SampleGenerator sg,
@@ -348,6 +576,35 @@ struct ConeTraceScreen
         const float recovery = recoveryAmount(pixelIndex);
         float activeGate = lerp(detectThreshold, recoveryThreshold, recovery);
         float activeUnlockRate = lerp(unlockOutlierRate, recoveryUnlockRate, recovery);
+#if CLUSTER_FIXED_RAYS
+        bool fixedState = isFixedDirectionState(state.visibilityDepth);
+        // Reprojection clears the visibility reference on a changed receiver.
+        // Let the ordinary detector establish a reference before priming.
+        if (allowFixedTracking != 0u && enableVisibilityCheck != 0u && !cameraMoved() &&
+            vcdAction == NCR_VCD_ADJUST_THRESHOLDS && (fixedState || state.visibilityDepth == kStartFixedOnStop || (isClusterLocked(cs, lockCount) &&
+            isVisibilityReference(state.visibilityDepth))))
+        {
+            updateFixedDirectionHistory(pixel, cs, state, sd, mi, tanLobe, tracedRays);
+            return;
+        }
+        if (fixedState)
+        {
+            state = emptyClusterLockState();
+            frequencyCounts[pixelIndex] = 0u;
+        }
+#endif
+        if (state.visibilityDepth == kObservedLightLoss)
+            state.visibilityDepth = kAdapting;
+        else if (shareLightLoss != 0 && enableVisibilityCheck != 0 && !cameraMoved() &&
+                 isVisibilityReference(state.visibilityDepth) && isClusterLocked(cs, lockCount))
+        {
+            if (neighboringLightLoss(pixel, sd.posW, gNormal[pixel].xyz))
+            {
+                state = emptyClusterLockState();
+                state.visibilityDepth = kAdapting;
+                frequencyCounts[pixelIndex] = kAdaptationFrames;
+            }
+        }
         if (state.visibilityDepth == kAdapting)
         {
             // Keep the old probabilities and anchors. Shorten their effective
@@ -382,7 +639,7 @@ struct ConeTraceScreen
             if (any(abs(evidence) > float2(1.8f, 1.2f)))
             {
                 state.visibilityDepth = kAdapting;
-                frequencyCounts[pixelIndex] = 20u;
+                frequencyCounts[pixelIndex] = kAdaptationFrames;
             }
             else
             {
@@ -464,10 +721,28 @@ struct ConeTraceScreen
                 const uint epoch = phaseFrame / 8u;
                 const uint seedEpoch = phase == 0u && epoch > 0u ? epoch - 1u : epoch;
                 SampleGenerator detectorSg = SampleGenerator(pixel, seedEpoch ^ 0x68bc21ebu);
-                hitValid = traceDepthSample(sd, mi, detectorSg, t, tracedRays);
                 newDirection = state.visibilityDepth == 0u || (visibilityFrameAdvanced != 0u && phase == 1u);
+                const bool wasBright = wasBrightVisibilitySample(state.visibilityDepth);
+                const bool measureLight = checkBrightReflections != 0 && (newDirection || wasBright);
+                float luminance;
+                hitValid = traceDepthSample(sd, mi, detectorSg, t, tracedRays, measureLight, luminance);
                 changed = !newDirection && visibilityDepthChanged(state.visibilityDepth, hitValid, t, epsScene);
-                if (newDirection) state.visibilityDepth = packVisibilityDepth(hitValid, t);
+                if (newDirection)
+                {
+                    state.visibilityDepth = packVisibilityDepth(hitValid, t);
+                    if (checkBrightReflections != 0 && luminance > 1.f)
+                        state.visibilityDepth = hitValid ? state.visibilityDepth | 0x8000u : kBrightVisibilityMiss;
+                }
+                else if (!changed && checkBrightReflections != 0 && luminance < 0.5f && wasBright)
+                {
+                    // The same direction lost a bright emitter or environment. Start
+                    // independent baseline updates next frame. Never fold this detector
+                    // ray into the mixture or request a second ray for the transition.
+                    state = emptyClusterLockState();
+                    state.visibilityDepth = kObservedLightLoss;
+                    frequencyCounts[pixelIndex] = kAdaptationFrames;
+                    return;
+                }
             }
             else
             {
@@ -478,11 +753,18 @@ struct ConeTraceScreen
             if (changed)
             {
                 InterlockedAdd(farValidationStats[6], 1u);
-                if (enableVCDRecovery != 0)
+                if (adjustVCDThresholds != 0) vcdRecovery[pixelIndex] = recoveryFrames + 1u;
+                if (vcdAction == NCR_VCD_SHORTEN || vcdAction == NCR_VCD_UNLOCK)
+                {
+                    // The baseline was a repeated detector direction. Preserve the
+                    // mixture and let the next independent sample update it.
+                    reduceVCDHistory(cs, state);
+                    return;
+                }
+                if (adjustVCDThresholds != 0)
                 {
                     // VCD only changes detector sensitivity. Preserve counts, the
                     // mixture, detector EMA and depth reference until a real unlock.
-                    vcdRecovery[pixelIndex] = recoveryFrames + 1u;
                     if (diagnosticVCDImmediateUnlock == 0)
                     {
                         activeGate = recoveryThreshold;
@@ -496,26 +778,27 @@ struct ConeTraceScreen
             const bool unlock = state.outlier >= activeUnlockRate || state.drift >= unlockDrift;
             bool frequencyMismatch = false;
             if (!changed && !unlock && sharedDetector && newDirection && checkFrequency != 0)
+            {
                 frequencyMismatch = frequencyChanged(pixelIndex, cs, hitValid, t, tanLobe);
+            }
             if (frequencyMismatch)
             {
                 // Keep the current frame intact. The next baseline starts a new
                 // estimator, independently of the direction that triggered it.
                 state.visibilityDepth = gradualFrequencyUpdate != 0u ? kAdapting : kFrequencyResetPending;
-                if (gradualFrequencyUpdate != 0u) frequencyCounts[pixelIndex] = 20u;
+                if (gradualFrequencyUpdate != 0u) frequencyCounts[pixelIndex] = kAdaptationFrames;
                 return;
             }
-            const bool forcedVCD = changed && (enableVCDRecovery == 0 || diagnosticVCDImmediateUnlock != 0);
+            const bool forcedVCD = changed && (vcdAction == NCR_VCD_CLEAR || (adjustVCDThresholds != 0 && diagnosticVCDImmediateUnlock != 0));
             if (forcedVCD || unlock)
             {
                 rebuilding = allowFastRebuild;
                 if (sharedDetector)
                 {
-                    if (changed && enableVCDRecovery != 0)
+                    if (changed && vcdAction != NCR_VCD_CLEAR)
                     {
                         // Reached only after detector/drift unlock, unless explicitly
                         // reproducing the previous immediate-unlock experiment.
-                        vcdRecovery[pixelIndex] = recoveryFrames + 1u;
                         unlockClusterSet(cs);
                         state = emptyClusterLockState();
                         if (!reserveExtraRays(1u, false)) return;
@@ -608,9 +891,42 @@ struct ConeTraceScreen
         float cosLobe = 1.f;
         evalConeLobe(roughness, tanLobe, cosLobe);
 
+#if CLUSTER_FIXED_RAYS
+        if (standalone != 0u)
+        {
+            // Reprojected observations approximate the new cone. Replace one with
+            // the destination pixel's canonical GGX direction on each visit.
+            uint meta = clusterLockState[pixIdx];
+            uint count = meta & 63u;
+            uint lane = (meta >> 6u) & 31u;
+            SampleGenerator fixedSG = SampleGenerator(uint2(pixel.x, pixel.y * 32u + lane), 0u);
+            float depth;
+            uint rays = 0u;
+            bool found = traceDepthSample(sd, mi, fixedSG, depth, rays);
+#if COMPACT_FIXED_DEPTHS
+            storeFixedCode(pixIdx, lane, found ? encodeFixedDepth(depth) : 0u);
+#else
+            uint address = pixIdx * 16u + lane / 2u;
+            uint shift = (lane & 1u) * 16u;
+            uint code = found ? f32tof16(clamp(depth, 6.103515625e-5f, 65504.f)) : 0u;
+            motionDepths[address] = (motionDepths[address] & ~(0xffffu << shift)) | (code << shift);
+#endif
+            count = min(count + 1u, 32u);
+            clusterLockState[pixIdx] = (((lane + 1u) & 31u) << 6u) | count;
+            clusterHistory[pixIdx] = packClusterSet(fitFixedDepths(pixIdx, count));
+            uint waveRays = WaveActiveSum(rays);
+            uint fits = WaveActiveCountBits(true);
+            if (WaveIsFirstLane())
+            {
+                InterlockedAdd(farValidationStats[3], waveRays);
+                InterlockedAdd(farValidationStats[16], fits);
+            }
+            return;
+        }
+#endif
         ClusterSet cs = unpackClusterSet(clusterHistory[pixIdx]);
         uint remaining = vcdRecovery[pixIdx];
-        if (enableVCDRecovery == 0 || enableVisibilityCheck == 0 || cameraMoved()) remaining = 0u;
+        if (adjustVCDThresholds == 0 || enableVisibilityCheck == 0 || cameraMoved()) remaining = 0u;
         vcdRecovery[pixIdx] = remaining > 0u ? remaining - 1u : 0u;
         const float recovery = recoveryAmount(pixIdx);
         float activeGate = lerp(detectThreshold, recoveryThreshold, recovery);
@@ -655,25 +971,20 @@ struct ConeTraceScreen
                     (!newProbe && visibilityDepthChanged(lockState.visibilityDepth, probeHit, probeT, epsScene));
                 if (visibilityChanged)
                 {
-                    if (enableVCDRecovery != 0)
+                    if (adjustVCDThresholds != 0)
                     {
                         vcdRecovery[pixIdx] = recoveryFrames + 1u;
-                        if (diagnosticVCDImmediateUnlock != 0)
-                        {
-                            unlockClusterSet(cs);
-                            lockState = emptyClusterLockState();
-                        }
-                        else
-                        {
-                            activeGate = recoveryThreshold;
-                            activeUnlockRate = recoveryUnlockRate;
-                        }
+                        activeGate = recoveryThreshold;
+                        activeUnlockRate = recoveryUnlockRate;
                     }
-                    else
+                    if (vcdAction == NCR_VCD_CLEAR)
                     {
                         cs = emptyClusterSet();
                         lockState = emptyClusterLockState();
                     }
+                    else if (vcdAction == NCR_VCD_UNLOCK || vcdAction == NCR_VCD_SHORTEN ||
+                             (adjustVCDThresholds != 0 && diagnosticVCDImmediateUnlock != 0))
+                        reduceVCDHistory(cs, lockState);
                 }
                 if (newProbe || lockState.visibilityDepth == 0u)
                     lockState.visibilityDepth = packVisibilityDepth(probeHit, probeT);

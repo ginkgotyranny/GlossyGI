@@ -95,6 +95,28 @@ namespace
     const char kEnableClusterVisibilityCheck[] = "enableClusterVisibilityCheck";
     const char kUseReferenceConeTrace[] = "useReferenceConeTrace";
     const char kClusterMaxRays[] = "clusterMaxRays";
+    const char kVCDAdjustThresholds[] = "clusterVCDAdjustThresholds";
+    const char kVCDShorten[] = "clusterVCDShorten";
+    const char kVCDScheduledShorten[] = "clusterVCDScheduledShorten";
+    const char kCompactFixedDepths[] = "clusterCompactFixedDepths";
+    const Gui::DropdownList kClusterModes = {{0, "ClusterReuse"}, {1, "ClusterReuse+Rolling"}, {2, "ClusterRolling"}};
+
+    uint32_t clusterModeIndex(const std::string& name)
+    {
+        for (const auto& mode : kClusterModes)
+            if (mode.label == name) return mode.value;
+        FALCOR_THROW("Unknown clusterMode '{}'. Expected ClusterReuse, ClusterReuse+Rolling or ClusterRolling.", name);
+    }
+    const char kClusterFixedDirections[] = "clusterFixedDirections";
+    const char kShortHistoryOnObjectMotion[] = "clusterShortHistoryOnObjectMotion";
+    const char kGlobalHistoryShorten[] = "clusterGlobalHistoryShorten";
+    const char kBrightHistoryShorten[] = "clusterBrightHistoryShorten";
+    const char kBrightPixelThreshold[] = "clusterBrightPixelThreshold";
+    const char kBrightSourceThreshold[] = "clusterBrightSourceThreshold";
+    const char kVCDUnlock[] = "clusterVCDUnlock";
+    const char kVCDClear[] = "clusterVCDClear";
+    const char kVCDMaxCompressions[] = "clusterVCDMaxCompressions";
+    const char kVCDAction[] = "clusterVCDAction";
     const char kVCDRecovery[] = "clusterVCDRecovery";
     const char kVCDRecoveryThreshold[] = "clusterVCDRecoveryThreshold";
     const char kVCDRecoveryUnlockRate[] = "clusterVCDRecoveryUnlockRate";
@@ -225,6 +247,7 @@ static void regNeuralRadiosity(pybind11::module& m)
     pybind11::class_<NeuralRadiosity, RenderPass, ref<NeuralRadiosity>> pass(m, "NeuralRadiosity");
     pass.def("setDiagnosticEagerFrequencySurvey", &NeuralRadiosity::setDiagnosticEagerFrequencySurvey);
     pass.def("setDiagnosticVCDImmediateUnlock", &NeuralRadiosity::setDiagnosticVCDImmediateUnlock);
+    pass.def("setVCDAction", &NeuralRadiosity::setVCDAction);
     pass.def("setVCDRecovery", &NeuralRadiosity::setVCDRecovery);
     pass.def("getDiagnosticVCDRecovery", &NeuralRadiosity::getDiagnosticVCDRecovery);
     pass.def("clearHistory", &NeuralRadiosity::clearHistory);
@@ -235,9 +258,20 @@ static void regNeuralRadiosity(pybind11::module& m)
     pass.def("getDiagnosticSpecInput", &NeuralRadiosity::getDiagnosticSpecInput);
     pass.def("getDiagnosticSpecIndex", &NeuralRadiosity::getDiagnosticSpecIndex);
     pass.def("getDiagnosticSpecActive", &NeuralRadiosity::getDiagnosticSpecActive);
+    pass.def("getMemoryBreakdown", &NeuralRadiosity::getMemoryBreakdown);
+    pass.def("getDiagnosticFixedDepthBuffer", &NeuralRadiosity::getDiagnosticFixedDepthBuffer);
+    pass.def("getDiagnosticFixedLockBuffer", &NeuralRadiosity::getDiagnosticFixedLockBuffer);
+    pass.def("setSmoothFixedTakeover", &NeuralRadiosity::setSmoothFixedTakeover);
+    pass.def("setReflectionParallax", &NeuralRadiosity::setReflectionParallax);
+    pass.def_property("clusterMode", &NeuralRadiosity::getClusterMode, &NeuralRadiosity::setClusterMode);
+    pass.def_property("clusterCompactFixedDepths", &NeuralRadiosity::getCompactFixedDepths, &NeuralRadiosity::setCompactFixedDepths);
+    pass.def("setClusterTrackingMode", &NeuralRadiosity::setClusterTrackingMode);
+    pass.def_property("clusterFixedDirections", &NeuralRadiosity::getClusterFixedDirections, &NeuralRadiosity::setClusterFixedDirections);
     pass.def("getDiagnosticClusterHistory", &NeuralRadiosity::getDiagnosticClusterHistory);
     pass.def("inferDiagnosticSpecInputs", &NeuralRadiosity::inferDiagnosticSpecInputs);
     pass.def("setDiagnosticRenderOptions", &NeuralRadiosity::setDiagnosticRenderOptions);
+    pass.def("setBrightReflectionRecovery", &NeuralRadiosity::setBrightReflectionRecovery);
+    pass.def("setDiagnosticForceShortHistory", &NeuralRadiosity::setDiagnosticForceShortHistory);
     pass.def("setDiagnosticMotionFarWeights", &NeuralRadiosity::setDiagnosticMotionFarWeights);
     pass.def("setDiagnosticSpatialReuse", &NeuralRadiosity::setDiagnosticSpatialReuse);
     pass.def("setDiagnosticSpatialReuseLegacy", &NeuralRadiosity::setDiagnosticSpatialReuseLegacy);
@@ -280,8 +314,11 @@ static uint64_t gpuUsedMBs() {
 
 NeuralRadiosity::NeuralRadiosity(ref<Device> pDevice, const Properties& props) : RenderPass(pDevice)
 {
+    if (props.has(kVCDAction)) setVCDAction(props[kVCDAction]);
+    else if (props.has(kVCDRecovery)) setVCDAction(bool(props[kVCDRecovery]) ? NCR_VCD_ADJUST_THRESHOLDS : NCR_VCD_CLEAR);
     for (const auto& [key, value] : props)
     {
+        if (key == "clusterMode") continue; // Apply after reading legacy flags.
         if (key == kEnableTemporalSpecReuse)
             mEnableRenderSpecTemporalReuse = value;
         else if (key == kEnableClusterVisibilityCheck)
@@ -388,7 +425,20 @@ NeuralRadiosity::NeuralRadiosity(ref<Device> pDevice, const Properties& props) :
             mUseReferenceConeTrace = value;
         else if (key == kClusterVisibilityResetSamples)
             setVisibilityResetSamples(value);
-        else if (key == kVCDRecovery) mEnableVCDRecovery = value;
+        else if (key == kVCDAction || key == kVCDRecovery) continue; // Legacy defaults applied above.
+        else if (key == kVCDAdjustThresholds) mVCDAdjustThresholds = value;
+        else if (key == kVCDShorten) mVCDShorten = value;
+        else if (key == kVCDScheduledShorten || key == kVCDMaxCompressions) continue; // Retired VCD schedule.
+        else if (key == "mergeTrainRenderSync") mMergeTrainRenderSync = value;
+        else if (key == "renderIOChunks") mRenderIOChunks = value;
+        else if (key == kCompactFixedDepths) mCompactFixedDepths = value;
+        else if (key == "clusterStandaloneFDCT") mStandaloneFDCT = value;
+        else if (key == "clusterReprojection") mClusterReprojection = value;
+        else if (key == kClusterFixedDirections) mClusterFixedDirections = value;
+        else if (key == kShortHistoryOnObjectMotion || key == kGlobalHistoryShorten || key == kBrightHistoryShorten) continue;
+        else if (key == kBrightPixelThreshold || key == kBrightSourceThreshold) continue; // Retired brightness gate.
+        else if (key == kVCDUnlock) mVCDUnlock = value;
+        else if (key == kVCDClear) mVCDClear = value;
         else if (key == kVCDRecoveryThreshold)
         {
             float v = value;
@@ -461,9 +511,17 @@ NeuralRadiosity::NeuralRadiosity(ref<Device> pDevice, const Properties& props) :
             logWarning("Unknown property '{}' in NeuralRadiosity properties.", key);
     }
 
+    if (props.has("clusterMode"))
+    {
+        const uint32_t mode = clusterModeIndex(props.get<std::string>("clusterMode"));
+        mStandaloneFDCT = mode == 2;
+        mClusterFixedDirections = mode == 1;
+    }
+
     // Reject invalid startup values before allocating buffers or compiling shaders.
     auto require = [](bool valid, const char* message) { if (!valid) FALCOR_THROW("{}", message); };
     auto unit = [](float x) { return std::isfinite(x) && x >= 0.f && x <= 1.f; };
+    require(!props.has("renderIOChunks") || mRenderIOChunks >= 1, "renderIOChunks must be positive.");
     require(unit(mTrainCameraHeat) && unit(mTrainSceneHeat) && unit(mTrainLightMotionHeat) && unit(mTrainObjectMotionHeat),
         "Training heat must be in [0, 1].");
     require(std::isfinite(mTrainLrHot) && mTrainLrHot > 0.f && std::isfinite(mTrainLrCold) && mTrainLrCold > 0.f,
@@ -478,6 +536,8 @@ NeuralRadiosity::NeuralRadiosity(ref<Device> pDevice, const Properties& props) :
         uint64_t(mBatchSizeInit) * mNumRHSInit <= uint64_t(UINT32_MAX) - kModelBatchAlign && mNumRHSInit <= UINT32_MAX / 8,
         "Batch size must be a positive multiple of 256, with a non-overflowing RHS count.");
     require(unit(mRSRRProb) && mRSRRProb > 0.f && unit(mSpecularRoughnessThreshold), "Invalid RR probability or roughness threshold.");
+    // Saved graphs could encode scheduled shortening as their immediate VCD action.
+    if (props.has(kVCDScheduledShorten)) setVCDAction(NCR_VCD_ADJUST_THRESHOLDS);
     require(mEnvColorEncoding <= 2, "Environment encoding must be 0, 1 or 2.");
     auto checkGrid = [&](uint32_t levels, uint32_t features, uint32_t hash, uint32_t base, float scale) {
         require(levels >= 1 && levels <= 8 && (features == 2 || features == 4 || features == 8), "Grid levels must be 1..8 and features 2, 4 or 8.");
@@ -515,7 +575,17 @@ Properties NeuralRadiosity::getProperties() const
     props[kClusterMaxRays] = mClusterMaxRays;
     props[kClusterVisibilityResetSamples] = mClusterVisibilityResetSamples;
     props[kClusterSigmaPriorScale] = mClusterSigmaPriorScale;
-    props[kVCDRecovery] = mEnableVCDRecovery;
+    if (immediateVCDAction()) props[kVCDAction] = immediateVCDAction();
+    props[kVCDRecovery] = mVCDAdjustThresholds;
+    props[kVCDAdjustThresholds] = mVCDAdjustThresholds;
+    props[kVCDShorten] = mVCDShorten;
+    props["mergeTrainRenderSync"] = mMergeTrainRenderSync;
+    if (mRenderIOChunks) props["renderIOChunks"] = mRenderIOChunks;
+    props[kCompactFixedDepths] = mCompactFixedDepths;
+    props["clusterMode"] = getClusterMode();
+    props["clusterReprojection"] = mClusterReprojection;
+    props[kVCDUnlock] = mVCDUnlock;
+    props[kVCDClear] = mVCDClear;
     props[kVCDRecoveryThreshold] = mVCDRecoveryThreshold;
     props[kVCDRecoveryUnlockRate] = mVCDRecoveryUnlockRate;
     props[kVCDRecoveryFrames] = mVCDRecoveryFrames;
@@ -597,6 +667,67 @@ RenderPassReflection NeuralRadiosity::reflect(const CompileData& compileData)
     return reflector;
 }
 
+std::string NeuralRadiosity::getClusterMode() const
+{
+    return kClusterModes[mStandaloneFDCT ? 2 : (mClusterFixedDirections ? 1 : 0)].label;
+}
+
+void NeuralRadiosity::setClusterMode(const std::string& name)
+{
+    const uint32_t mode = clusterModeIndex(name);
+    if ((mode == 2) != mStandaloneFDCT)
+    {
+        mClusterFixedDirections = mode == 1;
+        setClusterTrackingMode(mode == 2, mClusterReprojection);
+    }
+    else if (!mStandaloneFDCT)
+        setClusterFixedDirections(mode == 1);
+}
+
+void NeuralRadiosity::setClusterTrackingMode(bool standalone, bool reprojection)
+{
+    if (mStandaloneFDCT == standalone && mClusterReprojection == reprojection) return;
+    clearHistory();
+    mStandaloneFDCT = standalone;
+    mClusterReprojection = reprojection;
+    mClusterHistoryWriteIdx = 0;
+    if (!usesFixedDepths()) mpClusterMotionDepths.reset();
+    // Drop reflected bindings too, so disabled histories can actually be released.
+    mpClusterReproject.reset();
+    mpConeTraceScreen.reset();
+    mpClusterSpatialReuse.reset();
+    mpClusterHistory[0].reset();
+    mVarsChanged = true;
+}
+
+void NeuralRadiosity::setCompactFixedDepths(bool enabled)
+{
+    if (mCompactFixedDepths == enabled) return;
+    mCompactFixedDepths = enabled;
+    if (!usesFixedDepths()) return;
+    clearHistory();
+    mFixedDepthScale = 0.f;
+    mpConeTraceScreen.reset();
+    mpClusterReproject.reset();
+    mpClusterMotionDepths.reset();
+    mpPreviousFixedDepths.reset();
+    mpClusterHistory[0].reset(); // Recreate both depth banks at the selected stride.
+    mVarsChanged = true;
+}
+
+void NeuralRadiosity::setClusterFixedDirections(bool enabled)
+{
+    if (mClusterFixedDirections == enabled) return;
+    if (mStandaloneFDCT) { mClusterFixedDirections = enabled; return; }
+    clearHistory();
+    mClusterFixedDirections = enabled;
+    mpConeTraceScreen.reset();
+    mpClusterSpatialReuse.reset();
+    mFixedDepthScale = 0.f;
+    mpClusterMotionDepths.reset();
+    mVarsChanged = true;
+}
+
 void NeuralRadiosity::execute(RenderContext* pRenderContext, const RenderData& renderData)
 {
     // renderData holds the requested resources
@@ -623,6 +754,8 @@ void NeuralRadiosity::execute(RenderContext* pRenderContext, const RenderData& r
     const bool viewChanged = std::memcmp(&camera.viewProjMatNoJitter, &camera.prevViewProjMatNoJitter,
                                          sizeof(camera.viewProjMatNoJitter)) != 0;
     // A short history can still carry the same isolated hit on the first still frame.
+    mViewJustStopped = !viewChanged && mPreviousViewChanged && mClusterHistoryValid;
+    mPreviousViewChanged = viewChanged;
     if (viewChanged) mMotionFarWeightFrames = kMotionFarWeightFadeFrames + 1;
     else if (mMotionFarWeightFrames) --mMotionFarWeightFrames;
     if (!mClusterHistoryValid || viewChanged) mClusterFrequencyFrames = 0;
@@ -642,6 +775,17 @@ void NeuralRadiosity::execute(RenderContext* pRenderContext, const RenderData& r
 
     // Prepare resources.
     prepareResources(pRenderContext, renderData);
+    if (usesFixedDepths() && mCompactFixedDepths && useClusterReuse())
+    {
+        const float diagonal = std::max(length(mpScene->getSceneBounds().extent()), 1e-3f);
+        // Keep a bank's codebook fixed while it is live. The last code reaches
+        // nearly 255 * scale; reinitialize before a growing scene exceeds it.
+        if (mFixedDepthScale == 0.f || diagonal > 254.f * mFixedDepthScale)
+        {
+            if (mFixedDepthScale > 0.f) clearRenderTemporalHistory(pRenderContext);
+            mFixedDepthScale = diagonal / 32.f;
+        }
+    }
 
     mVarsChanged = false;
 
@@ -649,18 +793,20 @@ void NeuralRadiosity::execute(RenderContext* pRenderContext, const RenderData& r
 
     const bool diagnose = mDiagnosticInterval && ((mFrameCount + 1) % mDiagnosticInterval == 0 || mFrameCount == 0);
     mpNRModel->setTrainingDiagnostics(diagnose);
+    const bool mergeUpdate = mMergeTrainRenderSync && !mTrainingPaused && mRenderMode == RenderMode::OnlineTrain &&
+        useClusterReuse() && mpDevice->getType() == Device::Type::Vulkan;
     // Train the model. Scripted pauses leave optimizer/EMA/schedule untouched.
     if (!mTrainingPaused && (mRenderMode == RenderMode::Train || mRenderMode == RenderMode::OnlineTrain))
     {
         updateTrainSchedule();
-        train(pRenderContext, renderData);
-        ++mTrainingBatchCount;
+        train(pRenderContext, renderData, mergeUpdate);
+        if (!mergeUpdate) ++mTrainingBatchCount;
     }
 
     // Render the scene.
     if (mRenderMode == RenderMode::Render || mRenderMode == RenderMode::OnlineTrain)
     {
-        render(pRenderContext, renderData);
+        render(pRenderContext, renderData, mergeUpdate);
     }
 
     bakeExport(pRenderContext);
@@ -757,12 +903,11 @@ void NeuralRadiosity::renderUI(Gui::Widgets& widget)
         }
         training.var("RHS Glossy Bounces", mRhsGlossyBounces, 0u, 8u);
         training.tooltip(
-            "Glossy RHS hits continue along a BSDF sample (with NEE) this many times\n"
-            "before the diffuse network is queried. 0 queries it at glossy hits, which\n"
-            "lets the diffuse network drift dark in glossy, high-albedo rooms."
+            "Maximum extra BSDF scatters at non-delta glossy hits on an RHS training path.\n"
+            "0 queries the diffuse network at the first such hit."
         );
         training.checkbox("Diffuse Trains On Glossy", mDiffTrainOnGlossy);
-        training.tooltip("Also train the diffuse network on glossy samples. Only useful with 0 glossy bounces.");
+        training.tooltip("Include glossy samples in diffuse training and query the diffuse network at glossy hits after the bounce budget is spent.");
 
         if (auto group = training.group("Training Schedule", false))
         {
@@ -808,7 +953,7 @@ void NeuralRadiosity::renderUI(Gui::Widgets& widget)
         }
     }
 
-    if (auto group = widget.group("Spatiotemporal Cluster Reuse", true))
+    if (auto group = widget.group("Specular Clusters", true))
     {
         if (group.checkbox("Enable", mEnableRenderSpecTemporalReuse))
         {
@@ -819,94 +964,55 @@ void NeuralRadiosity::renderUI(Gui::Widgets& widget)
             mVarsChanged = true;
         }
         group.tooltip(
-            "On: 1 ray/pixel baseline with world-anchored cluster history.\n"
-            "Off: original per-frame group-wide K-Means cone trace."
+            "Enable the selected cluster tracking mode. Disable to fit fresh samples with K-Means every frame."
         );
 
         if (mEnableRenderSpecTemporalReuse)
         {
-            if (group.checkbox("Visibility Change Detection", mEnableClusterVisibilityCheck)) clearHistory();
-            group.tooltip("Use repeated ray directions to detect visibility changes. Threshold recovery changes sensitivity; it does not force an unlock.");
+            uint32_t mode = mStandaloneFDCT ? 2u : (mClusterFixedDirections ? 1u : 0u);
+            if (group.dropdown("Mode", kClusterModes, mode)) setClusterMode(kClusterModes[mode].label);
+            group.tooltip(
+                "ClusterReuse accumulates samples into cluster history.\n"
+                "ClusterReuse+Rolling switches eligible stationary receivers to rolling depth samples.\n"
+                "ClusterRolling replaces one of 32 samples and refits each active glossy pixel every frame."
+            );
 
-            const bool recoveryActive = mEnableClusterVisibilityCheck && mEnableVCDRecovery;
-            if (recoveryActive) group.text("1: normal   2: after VCD   (2 returns to 1)");
-            group.var("lambda_d1", mClusterDetectThreshold, 0.1f, 8.f, 0.05f);
-            group.tooltip("Normal detector distance threshold. Smaller values classify more hits as outliers. This does not change cluster assignment.");
-            if (recoveryActive)
+            uint32_t ioChunks = mFullDiagnosticIO ? 1u : renderIOChunks();
+            if (group.var("Render I/O Chunks", ioChunks, 1u, std::max(16u, mRenderIOChunks)))
             {
-                group.var("lambda_d2", mVCDRecoveryThreshold, 0.05f, 8.f, 0.01f);
-                group.tooltip("Detector distance threshold immediately after VCD. Gradually returns to lambda_d1; VCD itself keeps counts and the mixture intact.");
+                mRenderIOChunks = ioChunks;
+                mFullDiagnosticIO = false;
+                mVarsChanged = true;
             }
-            group.var("Unlock Rate 1", mClusterUnlockOutlierRate, 0.05f, 1.f, 0.01f);
-            group.tooltip("Normal outlier-score threshold for unlocking. Lower = easier to unlock. This is not the detector EMA update rate.");
-            if (recoveryActive)
-            {
-                group.var("Unlock Rate 2", mVCDRecoveryUnlockRate, 0.01f, 1.f, 0.01f);
-                group.tooltip("Outlier-score threshold after VCD. Gradually returns to Unlock Rate 1. Equal values disable this part of adaptation.");
-                group.var("Recovery Frames (2 -> 1)", mVCDRecoveryFrames, 1u, 1024u);
-                group.tooltip("Linear recovery of both thresholds from 2 to 1. Repeated VCD changes restart the countdown; beta is unchanged.");
-            }
-            else if (mEnableClusterVisibilityCheck)
-                group.text("VCD uses hard reset; threshold 2 is inactive.");
+            group.tooltip("1 uses full-frame network I/O. More chunks use less GPU memory and can increase frame time.");
 
-            group.var("Lock Count (N_lock)", mClusterLockCount, 1.f, 255.f, 1.f);
-            group.tooltip("Effective observations required before the cluster mixture freezes. This is not a frame count or samples per cluster.");
+            if (usesFixedDepths())
+            {
+                bool compact = mCompactFixedDepths;
+                if (group.checkbox("12-bit Rolling Depths", compact)) setCompactFixedDepths(compact);
+                group.tooltip("Store 32 rolling depth samples per pixel in 12 bits each. Switching encoding clears cluster history.");
+            }
             if (group.button("Clear History")) clearHistory();
-
-            if (auto advanced = group.group("Advanced", false))
+            if (auto settings = group.group("Reprojection Settings", false))
             {
-                advanced.var("Assign Threshold (lambda)", mClusterAssignThreshold, 0.05f, 8.f, 0.01f);
-                advanced.tooltip("Depth-mode assignment threshold, separate from lambda_d1/d2. Smaller values split modes more finely. Clear History to compare a new partition from scratch.");
-                advanced.var("Detect Rate (beta)", mClusterDetectRate, 0.02f, 0.5f, 0.005f);
-                advanced.tooltip("EMA update rate of the outlier score per eligible detector observation, not per frame. It does not blend image colors.");
-                advanced.var("Max Rays / Pixel", mClusterMaxRays, 1u, 4u);
-                advanced.tooltip("Regular sampling loop limit. The global budget may limit extra rays.");
-                advanced.var("Max Count (N_max)", mClusterMaxCount, 1.f, 255.f, 1.f);
-                advanced.tooltip("Per-mode mean/variance count cap while accumulating; distinct from Lock Count.");
-                advanced.var("Release Weight", mClusterWeakWeight, 0.f, 0.5f, 0.005f);
-                advanced.var("Sigma Prior Scale", mClusterSigmaPriorScale, 0.f, 2.f, 0.01f);
-                advanced.tooltip("Initial spread of a new mode. 0 matches the training path's single-sample scale.");
+                bool reprojection = mClusterReprojection;
+                if (settings.checkbox("Reprojection", reprojection)) setClusterTrackingMode(mStandaloneFDCT, reprojection);
+                if (mClusterReprojection)
+                {
+                    settings.var("Normal Threshold", mClusterNormalThreshold, 0.f, 1.f, 0.005f);
+                    settings.var("Roughness Threshold", mClusterRoughnessThreshold, 0.f, 1.f, 0.005f);
+                    settings.var("Position Tolerance", mClusterPosThresholdRel, 0.f, 0.5f, 0.001f);
+                }
+            }
+            if (auto history = group.group("History Diagnostics", false))
+            {
+                history.checkbox("Clear On Geometry Moved", mClearHistoryOnGeometryMoved);
+                history.tooltip("Clear render history on each frame with moving geometry.");
+            }
 
-                if (auto motion = advanced.group("Motion and Reprojection", false))
-                {
-                    motion.var("Motion Memory", mClusterMotionMemory, 1.f, 32.f, 1.f);
-                    motion.tooltip("Effective history cap while moving. Shorter history follows motion faster but is noisier.");
-                    motion.var("Motion Drift", mClusterMotionDrift, 0.f, 1.f, 0.001f);
-                    motion.tooltip("Per-frame anchor drift in cone radii above which a pixel uses the moving-history cap.");
-                    motion.var("Unlock Drift", mClusterUnlockDrift, 0.05f, 4.f, 0.05f);
-                    motion.tooltip("Accumulated anchor drift in cone radii that unlocks a frozen mixture.");
-                    motion.var("Normal Threshold", mClusterNormalThreshold, 0.f, 1.f, 0.005f);
-                    motion.var("Roughness Threshold", mClusterRoughnessThreshold, 0.f, 1.f, 0.005f);
-                    motion.var("Position Tolerance", mClusterPosThresholdRel, 0.f, 0.5f, 0.001f);
-                }
-                if (auto spatial = advanced.group("Spatial Reuse", false))
-                {
-                    spatial.checkbox("Enable", mEnableClusterSpatialReuse);
-                    if (mEnableClusterSpatialReuse)
-                    {
-                        spatial.var("Taps", mClusterNumTaps, 0u, 16u);
-                        spatial.var("Radius Scale", mClusterGatherRadiusScale, 0.f, 8.f, 0.05f);
-                        spatial.var("Max Radius (px)", mClusterMaxGatherRadius, 1.f, 32.f, 0.5f);
-                        spatial.var("Gamma Max", mClusterGammaMax, 0.f, 1.f, 0.01f);
-                        spatial.var("Gamma Min", mClusterGammaMin, 0.f, 1.f, 0.01f);
-                        spatial.var("Confidence Count", mClusterConfidenceCount, 1.f, 255.f, 1.f);
-                    }
-                }
-                if (auto diagnostics = advanced.group("Diagnostics", false))
-                {
-                    if (mEnableClusterVisibilityCheck)
-                    {
-                        if (diagnostics.checkbox("VCD Threshold Recovery", mEnableVCDRecovery)) clearHistory();
-                        diagnostics.tooltip("On: VCD only switches thresholds. Off: restore the old hard-reset behavior.");
-                        if (!mEnableVCDRecovery)
-                        {
-                            diagnostics.var("Visibility Reset Samples", mClusterVisibilityResetSamples, 0u, 32u);
-                            diagnostics.tooltip("Extra fresh samples after a hard VCD reset. 0 disables; the extra-ray budget still applies.");
-                        }
-                    }
-                    diagnostics.checkbox("Clear On Geometry Moved", mClearHistoryOnGeometryMoved);
-                    diagnostics.tooltip("A playing animation may clear history every frame. Normally leave off and use local detection instead.");
-                }
+            if (!mStandaloneFDCT)
+            {
+                if (auto reuse = group.group("ClusterReuse Settings", true)) renderClusterReuseUI(reuse);
             }
         }
         else if (auto diagnostics = group.group("Diagnostics", false))
@@ -917,22 +1023,96 @@ void NeuralRadiosity::renderUI(Gui::Widgets& widget)
         }
     }
 
-    if (widget.checkbox("Post Filter", mEnablePostFilter))
+    if (auto filter = widget.group("Post Filter", false))
     {
-        mVarsChanged = true;
-    }
-    if (mEnablePostFilter)
-    {
-        widget.var("Post Filter Radius", mPostFilterRadius, 1u, 7u);
-        widget.tooltip("Kernel width is 2*radius+1. Radius 3/4/5 uses 49/81/121 taps. Larger kernels cost more and can soften detail.");
-        widget.var("Post Filter Strength", mPostFilterStrength, 1.f, 16.f, 0.1f);
-        widget.tooltip("1 preserves the original filter. Higher values relax albedo/color weights without more taps; fine textures and reflections may soften.");
-        if (auto advanced = widget.group("Post Filter Advanced", false))
+        if (filter.checkbox("Enable", mEnablePostFilter)) mVarsChanged = true;
+        if (mEnablePostFilter)
         {
-            advanced.checkbox("Color Weight", mPostFilterColorWeight);
-            advanced.tooltip("Use HDR radiance similarity; albedo, normal and spatial weights remain active when disabled.");
-            advanced.checkbox("Isolated Highlight Filter", mEnableIsolatedHighlightFilter);
-            if (advanced.checkbox("FXAA", mEnableFXAA)) mVarsChanged = true;
+            filter.var("Radius", mPostFilterRadius, 1u, 7u);
+            filter.tooltip("Kernel width is 2*radius+1. Radius 3/4/5 uses 49/81/121 taps. Larger kernels cost more and can soften detail.");
+            filter.var("Strength", mPostFilterStrength, 1.f, 16.f, 0.1f);
+            filter.tooltip("1 preserves the original filter. Higher values relax albedo/color weights without more taps; fine textures may soften.");
+            filter.checkbox("Color Weight", mPostFilterColorWeight);
+            filter.tooltip("Use HDR radiance similarity; albedo, normal and spatial weights remain active when disabled.");
+            filter.checkbox("Isolated Highlight Filter", mEnableIsolatedHighlightFilter);
+            if (filter.checkbox("FXAA", mEnableFXAA)) mVarsChanged = true;
+        }
+    }
+}
+
+void NeuralRadiosity::renderClusterReuseUI(Gui::Widgets& group)
+{
+    if (auto vcd = group.group("Visibility Change Detection", true))
+    {
+        if (vcd.checkbox("Enable VCD", mEnableClusterVisibilityCheck)) clearHistory();
+        vcd.tooltip("Enable visibility checks for cluster reuse and stationary rolling takeover.");
+        const bool recoveryActive = mEnableClusterVisibilityCheck && mVCDAdjustThresholds;
+        if (recoveryActive) vcd.text("1: normal   2: after VCD   (2 returns to 1)");
+        vcd.var("lambda_d1", mClusterDetectThreshold, 0.1f, 8.f, 0.05f);
+        vcd.tooltip("Normal detector distance threshold. Smaller values classify more hits as outliers. This does not change cluster assignment.");
+        if (recoveryActive)
+        {
+            vcd.var("lambda_d2", mVCDRecoveryThreshold, 0.05f, 8.f, 0.01f);
+            vcd.tooltip("Detector distance threshold immediately after VCD. Gradually returns to lambda_d1; VCD itself keeps counts and the mixture intact.");
+        }
+        vcd.var("Unlock Rate 1", mClusterUnlockOutlierRate, 0.05f, 1.f, 0.01f);
+        vcd.tooltip("Normal outlier-score threshold for unlocking. Lower = easier to unlock. This is not the detector EMA update rate.");
+        if (recoveryActive)
+        {
+            vcd.var("Unlock Rate 2", mVCDRecoveryUnlockRate, 0.01f, 1.f, 0.01f);
+            vcd.tooltip("Outlier-score threshold after VCD. Gradually returns to Unlock Rate 1. Equal values disable this part of adaptation.");
+            vcd.var("Recovery Frames (2 -> 1)", mVCDRecoveryFrames, 1u, 1024u);
+            vcd.tooltip("Linear recovery of both thresholds from 2 to 1. Repeated VCD changes restart the countdown; beta is unchanged.");
+        }
+
+    }
+
+    group.var("Lock Count (N_lock)", mClusterLockCount, 1.f, 255.f, 1.f);
+    group.tooltip("Effective observations required before the cluster mixture freezes. This is not a frame count or samples per cluster.");
+
+    if (auto advanced = group.group("Advanced", false))
+    {
+        advanced.var("Assign Threshold (lambda)", mClusterAssignThreshold, 0.05f, 8.f, 0.01f);
+        advanced.tooltip("Depth-mode assignment threshold, separate from lambda_d1/d2. Smaller values split modes more finely. Clear History to compare a new partition from scratch.");
+        advanced.var("Detect Rate (beta)", mClusterDetectRate, 0.02f, 0.5f, 0.005f);
+        advanced.tooltip("EMA update rate of the outlier score per eligible detector observation, not per frame. It does not blend image colors.");
+        advanced.var("Max Rays / Pixel", mClusterMaxRays, 1u, 4u);
+        advanced.tooltip("Regular sampling loop limit. The global budget may limit extra rays.");
+        advanced.var("Max Count (N_max)", mClusterMaxCount, 1.f, 255.f, 1.f);
+        advanced.tooltip("Per-mode mean/variance count cap while accumulating; distinct from Lock Count.");
+        advanced.var("Release Weight", mClusterWeakWeight, 0.f, 0.5f, 0.005f);
+        advanced.tooltip("Release an individual mode when its weight falls below this threshold.");
+        advanced.var("Sigma Prior Scale", mClusterSigmaPriorScale, 0.f, 2.f, 0.01f);
+        advanced.tooltip("Initial spread of a new mode. 0 matches the training path's single-sample scale.");
+
+        if (auto motion = advanced.group("Motion", false))
+        {
+            motion.var("Motion Memory", mClusterMotionMemory, 1.f, 32.f, 1.f);
+            motion.tooltip("Effective history cap while moving. Shorter history follows motion faster but is noisier.");
+            motion.var("Motion Drift", mClusterMotionDrift, 0.f, 1.f, 0.001f);
+            motion.tooltip("Per-frame anchor drift in cone radii above which a pixel uses the moving-history cap.");
+            motion.var("Unlock Drift", mClusterUnlockDrift, 0.05f, 4.f, 0.05f);
+            motion.tooltip("Accumulated anchor drift in cone radii that unlocks a frozen mixture.");
+        }
+        if (auto spatial = advanced.group("Spatial Reuse", false))
+        {
+            spatial.checkbox("Enable", mEnableClusterSpatialReuse);
+            if (mEnableClusterSpatialReuse)
+            {
+                spatial.var("Taps", mClusterNumTaps, 0u, 16u);
+                spatial.var("Radius Scale", mClusterGatherRadiusScale, 0.f, 8.f, 0.05f);
+                spatial.var("Max Radius (px)", mClusterMaxGatherRadius, 1.f, 32.f, 0.5f);
+                spatial.var("Gamma Max", mClusterGammaMax, 0.f, 1.f, 0.01f);
+                spatial.var("Gamma Min", mClusterGammaMin, 0.f, 1.f, 0.01f);
+                spatial.var("Confidence Count", mClusterConfidenceCount, 1.f, 255.f, 1.f);
+            }
+        }
+        if (auto diagnostics = advanced.group("Diagnostics", false))
+        {
+            diagnostics.checkbox("Bright Reflection Recovery", mBrightReflectionRecovery);
+            diagnostics.tooltip("Use the existing visibility ray to detect a lost bright emitter or environment. During geometry motion, nearby bright pixels on the same surface can also shorten their history.");
+            diagnostics.checkbox("Force Short History", mDiagnosticForceShortHistory);
+            diagnostics.tooltip("Apply the Motion Memory observation cap to reprojected clusters every frame, even with a stationary camera.");
         }
     }
 }
@@ -940,6 +1120,7 @@ void NeuralRadiosity::renderUI(Gui::Widgets& widget)
 void NeuralRadiosity::setScene(RenderContext* pRenderContext, const ref<Scene>& pScene)
 {
     mpScene = pScene;
+    mFullDiagnosticIO = false;
     mDiagnosticHistoryFrozen = false;
     mDiagnosticSpatialReuseLegacy = false;
     mEnableFarModeValidation = true;
@@ -950,10 +1131,14 @@ void NeuralRadiosity::setScene(RenderContext* pRenderContext, const ref<Scene>& 
     mEnableClusterFastRebuild = true;
     mEnableClusterRayBudget = true;
     mMotionFarWeightFrames = 0;
+    mPreviousViewChanged = mViewJustStopped = false;
     mClusterVisibilityFrame = 0;
     mClusterVisibilityFrameAdvanced = true;
     mClusterGeometryMoved = false;
     mClusterGeometryMovedPreviousFrame = false;
+    mFixedDepthScale = 0.f;
+    mpPreviousFixedDepths.reset();
+    mpClusterMotionDepths.reset();
     mpFarValidationStats.reset();
     mpClusterFrequencyCounts.reset();
     mClusterFrequencyFrames = 0;
@@ -1126,32 +1311,76 @@ void NeuralRadiosity::logTrainSchedule(uint32_t events, bool heatRaised, float l
     mTrainHeatLogEvents = 0;
 }
 
-void NeuralRadiosity::render(RenderContext* pRenderContext, const RenderData& renderData)
+void NeuralRadiosity::prepareRenderCounts(RenderContext* pRenderContext, const RenderData& renderData)
 {
-    // submit(false) hands recorded work to the GPU without waiting for it. Falcor
-    // otherwise submits only at the CUDA interop syncs, so the GPU would sit idle
-    // while the CPU records the whole segment.
-    // First smooth pass.
     firstSmoothPass(pRenderContext, renderData);
     pRenderContext->submit(false);
-    // Compact pass.
-    compactPass(pRenderContext, renderData);
+    computeBatchCounts(pRenderContext, mpRenderBatch, mFrameDim.x * mFrameDim.y);
+    stageBatchCounts(pRenderContext, mpRenderBatch);
+}
+
+void NeuralRadiosity::render(RenderContext* pRenderContext, const RenderData& renderData, bool pendingUpdate)
+{
+    auto& batch = *mpRenderBatch;
+    if (!pendingUpdate) prepareRenderCounts(pRenderContext, renderData);
+    const uint32_t capacity = batch.ioCapacity();
+    // Prefix sums already provide the first window's layout on the GPU.
+    compactPass(pRenderContext, renderData, {0, capacity, 0, capacity});
     pRenderContext->submit(false);
-    // Cone tracing: either the spatiotemporal cluster reuse pipeline or the
-    // original per-frame group-wide K-Means.
-    coneTrace(pRenderContext, renderData, mpRenderBatch);
-    // Model querying: CUDA kernel.
-    modelInferenceCUDA(pRenderContext, mpRenderBatch);
-    // Resolve pass.
-    resolvePass(pRenderContext, renderData);
+    if (useClusterReuse())
+    {
+        if (!pendingUpdate) pRenderContext->submit(true);
+        batch.readCounts();
+        bakeHost("readcounts render");
+        // The first compaction populated the full source map. Advance all
+        // histories once, before any window overwrites the previous color.
+        clusterReuse(pRenderContext, renderData);
+
+        const uint32_t total = batch.specSize + batch.diffSize;
+        uint32_t begin = 0;
+        do
+        {
+            const uint32_t count = std::min(total - begin, capacity);
+            const uint32_t specBegin = std::min(begin, batch.specSize);
+            const uint32_t specCount = std::min(count, batch.specSize - specBegin);
+            const RenderIOWindow window{specBegin, specCount, begin - specBegin, count - specCount};
+            if (begin) compactPass(pRenderContext, renderData, window);
+            if (specCount) clusterSpatialReusePass(pRenderContext, renderData, window);
+            // An empty render window still owes the online optimizer its update.
+            if (count || pendingUpdate)
+            {
+                FALCOR_PROFILE(pRenderContext, "ModelInferenceCUDA");
+                pRenderContext->waitForFalcor(mpNRModel->stream(pendingUpdate));
+                if (pendingUpdate)
+                {
+                    bakeHost("train lhs");
+                    mpTrainLHSBatch->readCounts();
+                    mpNRModel->trainThenSignalInference(mpTrainLHSBatch->getDiffPtrs(), mpTrainLHSBatch->getSpecPtrs());
+                    ++mTrainingBatchCount;
+                    pendingUpdate = false;
+                }
+                if (count) bakeHost(fmt::format("infer render {} {} {} {}", window.specBegin, window.specCount, window.diffBegin, window.diffCount));
+                if (count) mpNRModel->inference(batch.getDiffPtrs(window.diffCount, specCount), batch.getSpecPtrs(specCount));
+                pRenderContext->waitForCuda(mpNRModel->stream(false));
+            }
+            resolvePass(pRenderContext, renderData, window);
+            begin += count;
+        } while (begin < total);
+    }
+    else
+    {
+        coneTraceBatch(pRenderContext, mpRenderBatch, renderData);
+        modelInferenceCUDA(pRenderContext, mpRenderBatch);
+        resolvePass(pRenderContext, renderData, {0, batch.specSize, 0, batch.diffSize});
+    }
     pRenderContext->submit(false);
     // Post-process filtering pass.
     postFilterPass(pRenderContext, renderData);
     // Snapshot the G-Buffer for next frame's reprojection.
-    if (useClusterReuse()) savePrevGBuffer(pRenderContext, renderData);
+    if (useClusterReuse() && mClusterReprojection) savePrevGBuffer(pRenderContext, renderData);
 }
 
-void NeuralRadiosity::train(RenderContext* pRenderContext, const RenderData& renderData)
+void NeuralRadiosity::train(RenderContext* pRenderContext, const RenderData& renderData, bool deferUpdate)
 {
     // submit(false) between passes lets the GPU start while the CPU records the
     // rest of the segment (see render()).
@@ -1170,6 +1399,9 @@ void NeuralRadiosity::train(RenderContext* pRenderContext, const RenderData& ren
         if (mpTrainRHSBatch->needSpec)
             coneTraceBatch(pRenderContext, mpTrainRHSBatch, renderData);
         // 3. Model inference
+        // Generate only masks, prefix sums and their readback here. RHS still
+        // owns the shared network I/O until its predictions have been resolved.
+        if (deferUpdate) prepareRenderCounts(pRenderContext, renderData);
         modelInferenceCUDA(pRenderContext, mpTrainRHSBatch);
         // 4. Resolve
         resolveBatch(pRenderContext, mpTrainRHSBatch);
@@ -1186,7 +1418,7 @@ void NeuralRadiosity::train(RenderContext* pRenderContext, const RenderData& ren
         // 3. Resolve RHS color (write to lhs->diffColor/specColor)
         resolveRHS(pRenderContext);
         // 4. Model forward (target should be written to diffColor/specColor)
-        modelTrainCUDA(pRenderContext, mpTrainLHSBatch);
+        if (!deferUpdate) modelTrainCUDA(pRenderContext, mpTrainLHSBatch);
     }
 
     if (mRenderMode == RenderMode::Train)
@@ -1230,12 +1462,9 @@ void NeuralRadiosity::firstSmoothPass(RenderContext* pRenderContext, const Rende
     executePass(pRenderContext, mpFirstSmoothPass, "FirstSmoothPass", uint3(mFrameDim, 1));
 }
 
-void NeuralRadiosity::compactPass(RenderContext* pRenderContext, const RenderData& renderData)
+void NeuralRadiosity::compactPass(RenderContext* pRenderContext, const RenderData& renderData, const RenderIOWindow& window)
 {
     FALCOR_PROFILE(pRenderContext, "CompactPass");
-
-    // Prefix sum from active mask to index. The counts stay on the GPU.
-    computeBatchCounts(pRenderContext, mpRenderBatch, mFrameDim.x * mFrameDim.y);
 
     ShaderVar var = mpCompactPass->getRootVar();
     const auto name = "gCompactPass";
@@ -1254,17 +1483,17 @@ void NeuralRadiosity::compactPass(RenderContext* pRenderContext, const RenderDat
     var["specInput"] = mpRenderBatch->specInput;
     var["specSrc"] = mpRenderBatch->specSrc;
 
-    // With shared I/O the diffuse rows start after the padded specular rows. The
-    // specular total is only on the GPU here, so the shader reads it from `counts`.
-    var[name]["sharedIO"] = mpRenderBatch->sharedIO ? 1u : 0u;
+    var[name]["specBegin"] = window.specBegin;
+    var[name]["diffBegin"] = window.diffBegin;
+    var[name]["diffSize"] = window.diffCount;
+    var[name]["specSize"] = window.specCount;
+    var[name]["diffOffset"] = mpRenderBatch->diffInputOffset(window.specCount);
     var["batchCounts"] = mpRenderBatch->counts;
-
+    var[name]["firstWindow"] = uint32_t(window.first());
     executePass(pRenderContext, mpCompactPass, "CompactPass", uint3(mFrameDim, 1));
-
-    stageBatchCounts(pRenderContext, mpRenderBatch);
 }
 
-void NeuralRadiosity::resolvePass(RenderContext* pRenderContext, const RenderData& renderData)
+void NeuralRadiosity::resolvePass(RenderContext* pRenderContext, const RenderData& renderData, const RenderIOWindow& window)
 {
     FALCOR_PROFILE(pRenderContext, "ResolvePass");
 
@@ -1272,10 +1501,11 @@ void NeuralRadiosity::resolvePass(RenderContext* pRenderContext, const RenderDat
     const auto name = "gResolvePass";
     bindScreenData(var, renderData, name);
 
-    var[name]["diffSize"] = mpRenderBatch->diffSize;
-    var[name]["specSize"] = mpRenderBatch->specSize;
-    // Counts were read back at the inference sync, so the CPU knows the offset.
-    var[name]["diffColorOffset"] = mpRenderBatch->diffOutputOffset();
+    var[name]["specBegin"] = window.specBegin;
+    var[name]["diffBegin"] = window.diffBegin;
+    var[name]["diffSize"] = window.diffCount;
+    var[name]["specSize"] = window.specCount;
+    var[name]["diffColorOffset"] = mpRenderBatch->diffOutputOffset(window.specCount);
 
     var["diffActive"] = mpRenderBatch->diffActive;
     var["diffIndex"] = mpRenderBatch->diffIndex;
@@ -1285,6 +1515,8 @@ void NeuralRadiosity::resolvePass(RenderContext* pRenderContext, const RenderDat
     var["specIndex"] = mpRenderBatch->specIndex;
     var["specColor"] = mpRenderBatch->specColor;
 
+    var["prevPosRoughness"] = mpPrevPos;
+    var[name]["savePrevPos"] = uint32_t(useClusterReuse() && mClusterReprojection);
     var["tempColor"] = mpRenderTempColor;
 
     if (mRenderMode == RenderMode::Train || mRenderMode == RenderMode::OnlineTrain)
@@ -1571,27 +1803,13 @@ void NeuralRadiosity::resolveBatch(RenderContext* pRenderContext, std::shared_pt
 
 bool NeuralRadiosity::useClusterReuse() const
 {
-    return mEnableRenderSpecTemporalReuse && mpClusterHistory[0] && mpClusterHistory[1] &&
-        mpClusterLockState[0] && mpClusterLockState[1] && mpPrevPos;
-}
-
-void NeuralRadiosity::coneTrace(RenderContext* pRenderContext, const RenderData& renderData, std::shared_ptr<RayBatchBuffer> pRayBatch)
-{
-    // Training always uses K-Means. Rendering may build the same specInput
-    // layout from the screen-space cluster history.
-    if (pRayBatch == mpRenderBatch && useClusterReuse())
-    {
-        clusterReuse(pRenderContext, renderData);
-        return;
-    }
-
-    coneTraceBatch(pRenderContext, pRayBatch, renderData);
+    return mEnableRenderSpecTemporalReuse && mpClusterHistory[0] && mpClusterLockState[0];
 }
 
 void NeuralRadiosity::coneTraceBatch(RenderContext* pRenderContext, std::shared_ptr<RayBatchBuffer> pRayBatch, const RenderData& renderData, uint32_t sampleFrame)
 {
-    // This frame's specular count is only known on the GPU here. specSize still
-    // holds the previous frame's count and sizes the grid (see specDispatchItems).
+    // Training can size its dispatch using the previous readback. The shader
+    // always bounds its work with the current compacted GPU count.
     if (!pRayBatch->needSpec) return;
 
     {
@@ -1678,30 +1896,28 @@ void NeuralRadiosity::clusterReuse(RenderContext* pRenderContext, const RenderDa
 {
     FALCOR_PROFILE(pRenderContext, "ClusterReuse");
 
-    // The cluster passes size their dispatches from specSize on the CPU, so this
-    // path still waits for the compaction counts.
-    pRenderContext->submit(true);
-    mpRenderBatch->readCounts();
-    bakeHost("readcounts render");
-
-    // Ping-pong: the reproject pass reads [1 - write] and seeds [write], the cone
-    // trace updates [write] in place, and the spatial pass only reads it.
+    // Reproject the authoritative history: clusters in hybrid mode, raw depth
+    // observations in FDCT-only mode. Screen-space histories update in place.
     if (!mDiagnosticHistoryFrozen)
     {
-        mClusterHistoryWriteIdx ^= 1u;
+        if (mClusterReprojection && !mStandaloneFDCT) mClusterHistoryWriteIdx ^= 1u;
+        if (mStandaloneFDCT && mClusterReprojection)
+        {
+            std::swap(mpPreviousFixedDepths, mpClusterMotionDepths);
+            std::swap(mpClusterLockState[0], mpClusterLockState[1]);
+        }
 
         clusterReprojectPass(pRenderContext, renderData);
+        if (mStandaloneFDCT && mClusterReprojection) pRenderContext->uavBarrier(mpClusterMotionDepths.get());
         pRenderContext->uavBarrier(mpClusterHistory[mClusterHistoryWriteIdx].get());
         pRenderContext->uavBarrier(mpClusterLockState[mClusterHistoryWriteIdx].get());
-        pRenderContext->uavBarrier(mpVCDRecovery[mClusterHistoryWriteIdx].get());
+        if (!mStandaloneFDCT) pRenderContext->uavBarrier(mpVCDRecovery[mClusterHistoryWriteIdx].get());
 
         coneTraceScreenPass(pRenderContext, renderData);
         pRenderContext->uavBarrier(mpClusterHistory[mClusterHistoryWriteIdx].get());
         pRenderContext->uavBarrier(mpClusterLockState[mClusterHistoryWriteIdx].get());
-        pRenderContext->uavBarrier(mpVCDRecovery[mClusterHistoryWriteIdx].get());
+        if (!mStandaloneFDCT) pRenderContext->uavBarrier(mpVCDRecovery[mClusterHistoryWriteIdx].get());
     }
-
-    clusterSpatialReusePass(pRenderContext, renderData);
 
     mClusterHistoryValid = true;
 }
@@ -1718,6 +1934,12 @@ void NeuralRadiosity::clusterReprojectPass(RenderContext* pRenderContext, const 
 
     var[name]["frameDim"] = mFrameDim;
     var[name]["frameCount"] = mFrameCount;
+    var[name]["reproject"] = uint32_t(mClusterReprojection);
+    var[name]["standalone"] = uint32_t(mStandaloneFDCT);
+    var[name]["reflectionParallax"] = uint32_t(mReflectionParallax);
+    var[name]["depthWords"] = mCompactFixedDepths ? 12u : 16u;
+    var["depthsIn"] = mpPreviousFixedDepths;
+    var["depthsOut"] = mStandaloneFDCT ? mpClusterMotionDepths : nullptr;
     var[name]["historyValid"] = mClusterHistoryValid ? 1u : 0u;
     var[name]["epsScene"] = epsScene;
     var[name]["normalThreshold"] = mClusterNormalThreshold;
@@ -1725,6 +1947,10 @@ void NeuralRadiosity::clusterReprojectPass(RenderContext* pRenderContext, const 
     var[name]["posThresholdRel"] = mClusterPosThresholdRel;
     var[name]["motionDrift"] = mClusterMotionDrift;
     var[name]["motionMemory"] = mClusterMotionMemory;
+    var[name]["startFixedOnStop"] = mViewJustStopped && mClusterFixedDirections && mEnableClusterRayBudget &&
+        mEnableClusterVisibilityCheck && immediateVCDAction() == NCR_VCD_ADJUST_THRESHOLDS &&
+        !mDiagnosticForceShortHistory && !mBrightReflectionRecovery && mClusterVisibilityResetSamples == 0u ? 1u : 0u;
+    var[name]["forceShortHistory"] = mDiagnosticForceShortHistory ? 1u : 0u;
 
     var["gPos"] = renderData.getTexture(kOutputPos);
     var["gDir"] = renderData.getTexture(kOutputDir);
@@ -1735,7 +1961,6 @@ void NeuralRadiosity::clusterReprojectPass(RenderContext* pRenderContext, const 
     var["gPrevPos"] = mpPrevPos;
     var["gPrevDir"] = mpPrevDir;
     var["gPrevNormal"] = mpPrevNormal;
-    var["gPrevRoughness"] = mpPrevRoughness;
     var["prevSpecActive"] = mpPrevSpecActive;
 
     var["specActive"] = mpRenderBatch->specActive;
@@ -1759,7 +1984,7 @@ void NeuralRadiosity::coneTraceScreenPass(RenderContext* pRenderContext, const R
     const float epsScene = clusterSceneEpsilon(aabb);
 
     if (!mpFarValidationStats)
-        mpFarValidationStats = mpDevice->createStructuredBuffer(sizeof(uint32_t), 16,
+        mpFarValidationStats = mpDevice->createStructuredBuffer(sizeof(uint32_t), 17,
             ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess, MemoryType::DeviceLocal, nullptr, false);
     pRenderContext->clearUAV(mpFarValidationStats->getUAV().get(), uint4(0));
     bakeHost("clearstats");
@@ -1781,10 +2006,13 @@ void NeuralRadiosity::coneTraceScreenPass(RenderContext* pRenderContext, const R
     var[name]["unlockDrift"] = mClusterUnlockDrift;
     var[name]["unlockOutlierRate"] = mClusterUnlockOutlierRate;
     var[name]["maxRays"] = mClusterMaxRays;
+    var[name]["standalone"] = uint32_t(mStandaloneFDCT);
     var[name]["enableVisibilityCheck"] = mEnableClusterVisibilityCheck ? 1u : 0u;
 
     var[name]["diagnosticVCDImmediateUnlock"] = mDiagnosticVCDImmediateUnlock ? 1u : 0u;
-    var[name]["enableVCDRecovery"] = mEnableVCDRecovery ? 1u : 0u;
+    var[name]["vcdAction"] = immediateVCDAction();
+    var[name]["adjustVCDThresholds"] = mVCDAdjustThresholds ? 1u : 0u;
+    var[name]["motionMemory"] = mClusterMotionMemory;
     var[name]["recoveryThreshold"] = mVCDRecoveryThreshold;
     var[name]["recoveryUnlockRate"] = mVCDRecoveryUnlockRate;
     var[name]["recoveryFrames"] = mVCDRecoveryFrames;
@@ -1792,19 +2020,45 @@ void NeuralRadiosity::coneTraceScreenPass(RenderContext* pRenderContext, const R
     var[name]["visibilityFrame"] = mClusterVisibilityFrame;
     var[name]["visibilityFrameAdvanced"] = mClusterVisibilityFrameAdvanced ? 1u : 0u;
     var[name]["enableRayBudget"] = mEnableClusterRayBudget ? 1u : 0u;
+    if (usesFixedDepths())
+    {
+        // Reprojection finished reading this bank. Reuse it for display-only partial fits.
+        const bool smooth = mSmoothFixedTakeover && mClusterReprojection && !mStandaloneFDCT;
+        var[name]["smoothTakeover"] = uint32_t(smooth);
+        var["partialFit"] = smooth ? mpClusterHistory[1 - mClusterHistoryWriteIdx] : nullptr;
+        var[name]["allowFixedTracking"] = !mDiagnosticForceShortHistory && !mBrightReflectionRecovery && mClusterVisibilityResetSamples == 0u ? 1u : 0u;
+    }
     var[name]["conserveMergeCounts"] = mConserveClusterMergeCounts ? 1u : 0u;
     var[name]["enableFastRebuild"] = mEnableClusterFastRebuild ? 1u : 0u;
     var[name]["visibilityResetSamples"] = mClusterVisibilityResetSamples;
     var[name]["enableFarModeValidation"] = mEnableFarModeValidation ? 1u : 0u;
     var[name]["diagnosticSamplingPeriod"] = mDiagnosticSamplingPeriod;
     const uint32_t pixelCount = mFrameDim.x * mFrameDim.y;
-    if (!mpClusterFrequencyCounts || mpClusterFrequencyCounts->getElementCount() != pixelCount)
+    if (!mStandaloneFDCT && (!mpClusterFrequencyCounts || mpClusterFrequencyCounts->getElementCount() != pixelCount))
     {
         mpClusterFrequencyCounts = mpDevice->createStructuredBuffer(sizeof(uint32_t), pixelCount,
             ResourceBindFlags::UnorderedAccess, MemoryType::DeviceLocal, nullptr, false);
         pRenderContext->clearUAV(mpClusterFrequencyCounts->getUAV().get(), uint4(0));
     }
+    if (usesFixedDepths())
+    {
+        const uint32_t wordCount = (mCompactFixedDepths ? 12u : 16u) * pixelCount;
+        if (!mpClusterMotionDepths || mpClusterMotionDepths->getElementCount() != wordCount)
+        {
+            mpClusterMotionDepths = mpDevice->createStructuredBuffer(sizeof(uint32_t), wordCount,
+                ResourceBindFlags::UnorderedAccess, MemoryType::DeviceLocal, nullptr, false);
+            if (mCompactFixedDepths) pRenderContext->clearUAV(mpClusterMotionDepths->getUAV().get(), uint4(0u));
+        }
+        if (mCompactFixedDepths) var[name]["fixedDepthScale"] = mFixedDepthScale;
+        var["motionDepths"] = mpClusterMotionDepths;
+    }
     var["frequencyCounts"] = mpClusterFrequencyCounts;
+    var["previousColor"] = mpRenderTempColor;
+    var["previousLockState"] = mpClusterLockState[1 - mClusterHistoryWriteIdx];
+    var["previousPos"] = mpPrevPos;
+    var["previousNormal"] = mpPrevNormal;
+    var[name]["checkBrightReflections"] = mBrightReflectionRecovery && mClusterHistoryValid ? 1u : 0u;
+    var[name]["shareLightLoss"] = mClusterReprojection && mBrightReflectionRecovery && mClusterHistoryValid && mClusterFrequencyFrames == 200 ? 1u : 0u;
     var[name]["diagnosticEagerFrequencySurvey"] = mDiagnosticEagerFrequencySurvey ? 1u : 0u;
     var[name]["gradualFrequencyUpdate"] = mGradualFrequencyUpdate ? 1u : 0u;
     var[name]["checkFrequency"] = mCheckClusterFrequency && mClusterFrequencyFrames > 0 ? 1u : 0u;
@@ -1832,7 +2086,7 @@ void NeuralRadiosity::coneTraceScreenPass(RenderContext* pRenderContext, const R
     executePass(pRenderContext, mpConeTraceScreen, "ConeTraceScreen", uint3(mpRenderBatch->specSize, 1, 1));
 }
 
-void NeuralRadiosity::clusterSpatialReusePass(RenderContext* pRenderContext, const RenderData& renderData)
+void NeuralRadiosity::clusterSpatialReusePass(RenderContext* pRenderContext, const RenderData& renderData, const RenderIOWindow& window)
 {
     FALCOR_PROFILE(pRenderContext, "ClusterSpatialReuse");
 
@@ -1843,16 +2097,17 @@ void NeuralRadiosity::clusterSpatialReusePass(RenderContext* pRenderContext, con
     const auto name = "gClusterSpatialReuse";
 
     var[name]["frameDim"] = mFrameDim;
-    var[name]["specSize"] = mpRenderBatch->specSize;
+    var[name]["specBegin"] = window.specBegin;
+    var[name]["specSize"] = window.specCount;
     var[name]["bboxMin"] = aabb.minPoint;
     var[name]["bboxMax"] = aabb.maxPoint;
     var[name]["epsScene"] = epsScene;
     var[name]["assignThreshold"] = mClusterAssignThreshold;
     var[name]["lockCount"] = mClusterLockCount;
-    var[name]["motionFarWeightStrength"] = mLimitMotionFarWeight
+    var[name]["motionFarWeightStrength"] = !mStandaloneFDCT && mLimitMotionFarWeight
         ? float(std::min(mMotionFarWeightFrames, kMotionFarWeightFadeFrames)) / float(kMotionFarWeightFadeFrames)
         : 0.f;
-    var[name]["enableSpatialReuse"] = mEnableClusterSpatialReuse ? 1u : 0u;
+    var[name]["enableSpatialReuse"] = !mStandaloneFDCT && mEnableClusterSpatialReuse ? 1u : 0u;
     var[name]["diagnosticLegacyReuse"] = mDiagnosticSpatialReuseLegacy ? 1u : 0u;
     var[name]["enableMirrorAlbedo"] = mEnableMirrorAlbedo ? 1u : 0u;
     var[name]["envColorEncoding"] = mEnvColorEncoding;
@@ -1863,6 +2118,14 @@ void NeuralRadiosity::clusterSpatialReusePass(RenderContext* pRenderContext, con
     var[name]["gammaMin"] = mClusterGammaMin;
     var[name]["confidenceCount"] = mClusterConfidenceCount;
 
+    var[name]["standalone"] = uint32_t(mStandaloneFDCT);
+    if (usesFixedDepths())
+    {
+        const bool smooth = mSmoothFixedTakeover && mClusterReprojection && !mStandaloneFDCT;
+        var[name]["smoothTakeover"] = uint32_t(smooth);
+        var["partialFit"] = smooth ? mpClusterHistory[1 - mClusterHistoryWriteIdx] : nullptr;
+        var["clusterLockState"] = mpClusterLockState[mClusterHistoryWriteIdx];
+    }
     var["specSrc"] = mpRenderBatch->specSrc;
     var["specInput"] = mpRenderBatch->specInput;
     var["specActive"] = mpRenderBatch->specActive;
@@ -1877,23 +2140,15 @@ void NeuralRadiosity::clusterSpatialReusePass(RenderContext* pRenderContext, con
 
     mpScene->bindShaderDataForRaytracing(pRenderContext, var["gScene"]);
 
-    if (mpRenderBatch->specSize == 0)
-    {
-        bakeSkippedPass(mpClusterSpatialReuse, "ClusterSpatialReuse");
-        return;
-    }
-
-    executePass(pRenderContext, mpClusterSpatialReuse, "ClusterSpatialReuse", uint3(mpRenderBatch->specSize, 1, 1));
+    executePass(pRenderContext, mpClusterSpatialReuse, "ClusterSpatialReuse", uint3(window.specCount, 1, 1));
 }
 
 void NeuralRadiosity::savePrevGBuffer(RenderContext* pRenderContext, const RenderData& renderData)
 {
     FALCOR_PROFILE(pRenderContext, "SavePrevGBuffer");
 
-    pRenderContext->copyResource(mpPrevPos.get(), renderData.getTexture(kOutputPos).get());
     pRenderContext->copyResource(mpPrevDir.get(), renderData.getTexture(kOutputDir).get());
     pRenderContext->copyResource(mpPrevNormal.get(), renderData.getTexture(kOutputNormal).get());
-    pRenderContext->copyResource(mpPrevRoughness.get(), renderData.getTexture(kOutputRoughness).get());
 
     // RayBatchBuffer never shrinks, so specActive can be larger than one frame
     // of pixels. Copy exactly the region the history is indexed over.
@@ -1933,6 +2188,8 @@ void NeuralRadiosity::updateFrameDim(const uint2 frameDim)
 
     if (any(mFrameDim != frameDim))
     {
+        // A different row stride invalidates screen-space banks even at equal pixel count.
+        if (mClusterHistoryValid) clearHistory();
         mVarsChanged = true;
     }
     mFrameDim = frameDim;
@@ -2173,6 +2430,8 @@ void NeuralRadiosity::updatePrograms(RenderContext* pRenderContext, const Render
         desc.addShaderLibrary(kConeTraceScreenFile).csEntry("main");
 
         DefineList screenDefines = defines;
+        screenDefines.add("COMPACT_FIXED_DEPTHS", mCompactFixedDepths ? "1" : "0");
+        screenDefines.add("CLUSTER_FIXED_RAYS", usesFixedDepths() ? "1" : "0");
         screenDefines.add("CONE_TRACE_SCREEN_GROUP_SIZE", std::to_string(kClusterGroupSize));
         mpConeTraceScreen = ComputePass::create(mpDevice, desc, screenDefines, true);
 
@@ -2188,6 +2447,7 @@ void NeuralRadiosity::updatePrograms(RenderContext* pRenderContext, const Render
         desc.addShaderLibrary(kClusterSpatialReuseFile).csEntry("main");
 
         DefineList spatialDefines = defines;
+        spatialDefines.add("CLUSTER_FIXED_RAYS", usesFixedDepths() ? "1" : "0");
         spatialDefines.add("CLUSTER_SPATIAL_REUSE_GROUP_SIZE", std::to_string(kClusterGroupSize));
         mpClusterSpatialReuse = ComputePass::create(mpDevice, desc, spatialDefines, true);
 
@@ -2235,20 +2495,13 @@ void NeuralRadiosity::prepareResources(RenderContext* pRenderContext, const Rend
 
     if (!mpBindDummyBatch)
         mpBindDummyBatch = std::make_shared<RayBatchBuffer>(mpDevice, var, 1, mNumClusters, "BindDummy", true, true, true);
-    if (!mpRenderBatch)
-    {
-        // Shared diffuse/specular network I/O binds one buffer as both
-        // RWStructuredBuffer<DiffNetInput> and <SpecNetInput>. Vulkan addresses each
-        // binding with the shader's stride; D3D12 views use the buffer's struct size
-        // (SpecNetInput), which would misplace every diffuse row. D3D12 keeps
-        // separate buffers.
-        const bool sharedIO = mpDevice->getType() == Device::Type::Vulkan;
-        mpRenderBatch = std::make_shared<RayBatchBuffer>(mpDevice, var, mFrameDim.x * mFrameDim.y, mNumClusters, "RenderBatch", false, true, true, sharedIO);
-    }
+    const uint32_t ioChunks = mEnableRenderSpecTemporalReuse && !mFullDiagnosticIO ? renderIOChunks() : 1u;
+    if (!mpRenderBatch || mpRenderBatch->ioChunks != ioChunks)
+        mpRenderBatch = std::make_shared<RayBatchBuffer>(mpDevice, var, mFrameDim.x * mFrameDim.y, mNumClusters, "RenderBatch", false, true, true, RayBatchBuffer::IOLayout::RenderWindow, ioChunks);
     if (!mpTrainLHSBatch)
         mpTrainLHSBatch = std::make_shared<RayBatchBuffer>(mpDevice, var, mBatchSize, mNumClusters, "LHSBatch", true, true, true);
     if (!mpTrainRHSBatch)
-        mpTrainRHSBatch = std::make_shared<RayBatchBuffer>(mpDevice, var, mBatchSize * mNumRHS, mNumClusters, "RHSBatch", true, true, false);
+        mpTrainRHSBatch = std::make_shared<RayBatchBuffer>(mpDevice, var, mBatchSize * mNumRHS, mNumClusters, "RHSBatch", true, true, false, RayBatchBuffer::IOLayout::DiffuseRHS);
 
     if (mRenderMode == RenderMode::Render || mRenderMode == RenderMode::OnlineTrain)
     {
@@ -2260,10 +2513,15 @@ void NeuralRadiosity::prepareResources(RenderContext* pRenderContext, const Rend
         mpTrainRHSBatch->resize(mBatchSize * mNumRHS, mNumClusters);
     }
 
+    // RHS inference and resolve finish before rendering reuses these CUDA buffers.
+    mpRenderBatch->shareWorkspaceWithRHS(*mpTrainRHSBatch);
+
     // Spatiotemporal cluster reuse resources. The history is addressed per pixel
     // (not per compacted index) because both the reprojection and the spatial
     // gather need to reach arbitrary neighbouring pixels. With reuse off the
     // render path uses ConeTrace, so these copies are released.
+    if (!mStandaloneFDCT || !mClusterReprojection || !mEnableRenderSpecTemporalReuse) mpPreviousFixedDepths.reset();
+    if (mStandaloneFDCT || !mEnableRenderSpecTemporalReuse) mpClusterFrequencyCounts.reset();
     if (!mEnableRenderSpecTemporalReuse)
     {
         for (uint32_t i = 0; i < 2; ++i)
@@ -2272,11 +2530,15 @@ void NeuralRadiosity::prepareResources(RenderContext* pRenderContext, const Rend
             mpClusterLockState[i] = nullptr;
             mpVCDRecovery[i] = nullptr;
         }
+        if (mpClusterMotionDepths)
+        {
+            mpClusterMotionDepths.reset();
+            mpConeTraceScreen->getRootVar()["motionDepths"] = mpClusterMotionDepths;
+        }
         mpPrevSpecActive = nullptr;
         mpPrevPos = nullptr;
         mpPrevDir = nullptr;
         mpPrevNormal = nullptr;
-        mpPrevRoughness = nullptr;
         mClusterHistoryValid = false;
     }
     else
@@ -2286,23 +2548,29 @@ void NeuralRadiosity::prepareResources(RenderContext* pRenderContext, const Rend
         const bool historyResized =
             !mpClusterHistory[0] || mpClusterHistory[0]->getElementCount() != pixelCount ||
             !mpClusterLockState[0] || mpClusterLockState[0]->getElementCount() != pixelCount ||
-            !mpVCDRecovery[0] || mpVCDRecovery[0]->getElementCount() != pixelCount;
+            (!mStandaloneFDCT && (!mpVCDRecovery[0] || mpVCDRecovery[0]->getElementCount() != pixelCount));
 
         if (pixelCount > 0 && historyResized)
         {
             ShaderVar reprojectVar = mpClusterReproject->getRootVar();
             for (uint32_t i = 0; i < 2; ++i)
             {
-                mpClusterHistory[i] = mpDevice->createStructuredBuffer(
-                    reprojectVar["clusterHistoryOut"],
-                    pixelCount,
-                    ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess,
-                    MemoryType::DeviceLocal,
-                    nullptr,
-                    false
-                );
-                mpClusterHistory[i]->setName(fmt::format("NeuralRadiosity.ClusterHistory{}", i));
-
+                mpClusterHistory[i].reset();
+                mpClusterLockState[i].reset();
+                mpVCDRecovery[i].reset();
+                if (i == 1 && !mClusterReprojection) continue;
+                if (i == 0 || !mStandaloneFDCT)
+                {
+                    mpClusterHistory[i] = mpDevice->createStructuredBuffer(
+                        reprojectVar["clusterHistoryOut"],
+                        pixelCount,
+                        ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess,
+                        MemoryType::DeviceLocal,
+                        nullptr,
+                        false
+                    );
+                    mpClusterHistory[i]->setName(fmt::format("NeuralRadiosity.ClusterHistory{}", i));
+                }
                 mpClusterLockState[i] = mpDevice->createStructuredBuffer(
                     reprojectVar["clusterLockStateOut"],
                     pixelCount,
@@ -2311,33 +2579,57 @@ void NeuralRadiosity::prepareResources(RenderContext* pRenderContext, const Rend
                     nullptr,
                     false
                 );
-                mpVCDRecovery[i] = mpDevice->createStructuredBuffer(sizeof(uint32_t), pixelCount,
-                    ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess, MemoryType::DeviceLocal, nullptr, false);
-                mpVCDRecovery[i]->setName(fmt::format("NeuralRadiosity.VCDRecovery{}", i));
+                if (!mStandaloneFDCT)
+                {
+                    mpVCDRecovery[i] = mpDevice->createStructuredBuffer(sizeof(uint32_t), pixelCount,
+                        ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess, MemoryType::DeviceLocal, nullptr, false);
+                    mpVCDRecovery[i]->setName(fmt::format("NeuralRadiosity.VCDRecovery{}", i));
+                }
                 mpClusterLockState[i]->setName(fmt::format("NeuralRadiosity.ClusterLockState{}", i));
             }
 
-            mpPrevSpecActive = mpDevice->createStructuredBuffer(
-                reprojectVar["prevSpecActive"],
-                pixelCount,
-                ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess,
-                MemoryType::DeviceLocal,
-                nullptr,
-                false
-            );
-            mpPrevSpecActive->setName("NeuralRadiosity.PrevSpecActive");
-
+            if (mClusterReprojection)
+            {
+                mpPrevSpecActive = mpDevice->createStructuredBuffer(
+                    reprojectVar["prevSpecActive"],
+                    pixelCount,
+                    ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess,
+                    MemoryType::DeviceLocal,
+                    nullptr,
+                    false
+                );
+                mpPrevSpecActive->setName("NeuralRadiosity.PrevSpecActive");
+            }
+            else
+            {
+                mpPrevSpecActive.reset();
+                mpPrevPos.reset();
+                mpPrevNormal.reset();
+                mpPrevDir.reset();
+            }
+            if (mStandaloneFDCT)
+            {
+                const uint32_t words = pixelCount * (mCompactFixedDepths ? 12u : 16u);
+                auto bank = [&]() { return mpDevice->createStructuredBuffer(sizeof(uint32_t), words,
+                    ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess, MemoryType::DeviceLocal, nullptr, false); };
+                mpClusterMotionDepths = bank();
+                pRenderContext->clearUAV(mpClusterMotionDepths->getUAV().get(), uint4(0));
+                if (mClusterReprojection)
+                {
+                    mpPreviousFixedDepths = bank();
+                    pRenderContext->clearUAV(mpPreviousFixedDepths->getUAV().get(), uint4(0));
+                }
+            }
             clearRenderTemporalHistory(pRenderContext);
         }
 
         const bool prevResized =
             !mpPrevPos || mpPrevPos->getWidth() != mFrameDim.x || mpPrevPos->getHeight() != mFrameDim.y;
 
-        if (pixelCount > 0 && prevResized)
+        if (mClusterReprojection && pixelCount > 0 && prevResized)
         {
-            // Exact copies of the render-graph G-Buffer channels: the previous
-            // frame's (pos, dir, normal, roughness) is what turns a stored t_k
-            // back into a world anchor.
+            // Resolve stores roughness in previous position.w at full precision.
+            // Direction and normal are copied verbatim after rendering.
             const auto createPrev = [&](ResourceFormat format, const char* name)
             {
                 ref<Texture> pTex = mpDevice->createTexture2D(
@@ -2351,7 +2643,6 @@ void NeuralRadiosity::prepareResources(RenderContext* pRenderContext, const Rend
             mpPrevPos = createPrev(ResourceFormat::RGBA32Float, "NeuralRadiosity.PrevPos");
             mpPrevDir = createPrev(ResourceFormat::RGBA32Float, "NeuralRadiosity.PrevDir");
             mpPrevNormal = createPrev(ResourceFormat::RGBA32Float, "NeuralRadiosity.PrevNormal");
-            mpPrevRoughness = createPrev(ResourceFormat::R32Float, "NeuralRadiosity.PrevRoughness");
 
             clearRenderTemporalHistory(pRenderContext);
         }
@@ -2398,6 +2689,7 @@ void NeuralRadiosity::clearRenderTemporalHistory(RenderContext* pRenderContext)
     if (mpPrevSpecActive) pRenderContext->clearUAV(mpPrevSpecActive->getUAV().get(), uint4(0));
 
     mMotionFarWeightFrames = 0;
+    mPreviousViewChanged = mViewJustStopped = false;
     mClusterHistoryValid = false;
 }
 
@@ -2772,9 +3064,50 @@ void NeuralRadiosity::configureDiagnostics(uint32_t interval, uint32_t x, uint32
     mLastDiagnostics = "{}";
 }
 
+std::string NeuralRadiosity::getMemoryBreakdown() const
+{
+    // Logical bytes of resident resources. Shared CUDA I/O is counted once;
+    // allocator reservations and the CUDA context are measured at process level.
+    using Json = nlohmann::json;
+    auto batch = [](const std::shared_ptr<RayBatchBuffer>& b)
+    {
+        if (!b) return uint64_t(0);
+        uint64_t bytes = 0;
+        std::vector<const Buffer*> seen;
+        for (const auto& buffer : {b->pos, b->dir, b->normal, b->albedo, b->roughness, b->vbuffer, b->color, b->emission,
+            b->diffActive, b->diffIndex, b->diffInput, b->diffColor, b->specSrc, b->specActive, b->specIndex, b->specInput,
+            b->specColor, b->counts})
+        {
+            if (!buffer || std::find(seen.begin(), seen.end(), buffer.get()) != seen.end()) continue;
+            seen.push_back(buffer.get());
+            // The render workspace already accounts for the RHS network input and output.
+            if (b->ioLayout == RayBatchBuffer::IOLayout::DiffuseRHS && (buffer == b->diffInput || buffer == b->diffColor)) continue;
+            bytes += buffer->getSize();
+        }
+        return bytes;
+    };
+    const auto bytes = [](const auto& r) -> uint64_t { return r ? r->getSize() : 0; };
+    const auto textureBytes = [](const ref<Texture>& t) -> uint64_t { return t ? t->getTextureSizeInBytes() : 0; };
+    uint64_t outputs = 0;
+    for (const auto& channel : kOutputChannels)
+        outputs += uint64_t(mFrameDim.x) * mFrameDim.y * getFormatBytesPerBlock(channel.format);
+    return Json{{"graph_output_logical_bytes", outputs}, {"render_batch", batch(mpRenderBatch)}, {"train_lhs", batch(mpTrainLHSBatch)},
+        {"train_rhs", batch(mpTrainRHSBatch)}, {"diagnostic_batches", batch(mpDiagnosticLHS) + batch(mpDiagnosticRHS)},
+        {"render_io_row_capacity", mpRenderBatch ? mpRenderBatch->ioCapacity() : 0},
+        {"render_shared_io", mpRenderBatch ? bytes(mpRenderBatch->specInput) + bytes(mpRenderBatch->specColor) : 0},
+        {"cluster_banks", bytes(mpClusterHistory[0]) + bytes(mpClusterHistory[1])},
+        {"lock_banks", bytes(mpClusterLockState[0]) + bytes(mpClusterLockState[1])},
+        {"vcd_banks", bytes(mpVCDRecovery[0]) + bytes(mpVCDRecovery[1])},
+        {"previous_active", bytes(mpPrevSpecActive)}, {"frequency", bytes(mpClusterFrequencyCounts)},
+        {"previous_gbuffer", textureBytes(mpPrevPos) + textureBytes(mpPrevDir) + textureBytes(mpPrevNormal)},
+        {"color_scratch", textureBytes(mpRenderTempColor) + textureBytes(mpPostFilterTempColor)},
+        {"fixed_depths", bytes(mpClusterMotionDepths) + bytes(mpPreviousFixedDepths)},
+        {"env_cubemap", textureBytes(mpPrefiltEnvCubemap)}, {"fixed_depth_scale", mFixedDepthScale}}.dump();
+}
+
 std::string NeuralRadiosity::getFarModeValidationStats()
 {
-    uint32_t counts[16] = {};
+    uint32_t counts[17] = {};
     if (mpFarValidationStats) mpDevice->getRenderContext()->readBuffer(mpFarValidationStats.get(), counts, 0, sizeof(counts));
     const uint32_t n = mpRenderBatch ? mpRenderBatch->specSize : 0u;
     return nlohmann::json({{"validated_pixels", counts[0]}, {"extra_samples", 32ull * counts[0]},
@@ -2782,7 +3115,8 @@ std::string NeuralRadiosity::getFarModeValidationStats()
         {"regular_reserved", counts[1]}, {"validation_reserved", counts[2]},
         {"traced_rays", counts[3]}, {"ray_limit", uint64_t(n) + n / 2u + (mClusterVisibilityResetSamples ? n / 2u : 0u)},
         {"regular_denied", counts[4]}, {"validation_denied", counts[5]},
-        {"visibility_resets", counts[6]}, {"deferred_resets", counts[7]},
+        {"fixed_direction_refits", counts[16]}, {"fixed_direction_bytes", (mpClusterMotionDepths ? mpClusterMotionDepths->getSize() : 0u) + (mpPreviousFixedDepths ? mpPreviousFixedDepths->getSize() : 0u)},
+        {"global_history_compressions", 0}, {"bright_history_compressions", 0}, {"scheduled_compressions", 0}, {"visibility_resets", counts[6]}, {"deferred_resets", counts[7]},
         {"visibility_batch_pixels", counts[10]}, {"visibility_batch_reserved", counts[11]},
         {"visibility_batch_denied", counts[12]}, {"visibility_batch_rays", counts[14]},
         {"visibility_batch_limit", mClusterVisibilityResetSamples ? n / 2u : 0u},
@@ -2828,6 +3162,46 @@ std::vector<float> NeuralRadiosity::inferDiagnosticSpecInputs(const std::vector<
     return result;
 }
 
+ref<Buffer> NeuralRadiosity::getDiagnosticSpecInput()
+{
+    if (!mpRenderBatch || mpRenderBatch->ioChunks == 1) return mpRenderBatch ? mpRenderBatch->specInput : nullptr;
+
+    // Raw diagnostic readers index the entire frame and can retain the buffer
+    // across frames. Materialize that view on demand using the last dispatch's
+    // G-buffer and history bindings, without advancing either history or training.
+    auto& batch = *mpRenderBatch;
+    auto* ctx = mpDevice->getRenderContext();
+    ctx->submit(true);
+    mFullDiagnosticIO = true;
+    batch.ioChunks = 1;
+    batch.shareWorkspaceWithRHS(*mpTrainRHSBatch);
+    if (batch.specSize) replayDiagnosticSpecRows(batch, 0, batch.specSize);
+    return batch.specInput;
+}
+
+void NeuralRadiosity::replayDiagnosticSpecRows(RayBatchBuffer& output, uint32_t begin, uint32_t count)
+{
+    auto* ctx = mpDevice->getRenderContext();
+    auto compact = mpCompactPass->getRootVar();
+    compact["specInput"] = output.specInput;
+    compact["diffInput"] = mpRenderBatch->diffInput;
+    auto range = compact["gCompactPass"];
+    range["specBegin"] = begin;
+    range["specSize"] = count;
+    range["diffSize"] = 0u;
+    range["firstWindow"] = 0u;
+    mpCompactPass->execute(ctx, uint3(mFrameDim, 1));
+
+    auto spatial = mpClusterSpatialReuse->getRootVar();
+    spatial["specInput"] = output.specInput;
+    spatial["gClusterSpatialReuse"]["specBegin"] = begin;
+    spatial["gClusterSpatialReuse"]["specSize"] = count;
+    mpClusterSpatialReuse->execute(ctx, uint3(count, 1, 1));
+    ctx->waitForFalcor(mpNRModel->stream(false));
+    mpNRModel->inference({nullptr, nullptr, 0}, output.getSpecPtrs(count));
+    ctx->waitForCuda(mpNRModel->stream(false));
+}
+
 std::string NeuralRadiosity::inspectRenderPixel(uint32_t x, uint32_t y)
 {
     using Json = nlohmann::json;
@@ -2840,9 +3214,21 @@ std::string NeuralRadiosity::inspectRenderPixel(uint32_t x, uint32_t y)
     if (!active) return result.dump();
     ctx->readBuffer(mpRenderBatch->specIndex.get(), &index, pixel * sizeof(uint32_t), sizeof(uint32_t));
     FALCOR_CHECK(index < mpRenderBatch->specSize, "Invalid compacted specular index in diagnostic readback.");
-    const uint32_t stride = mpRenderBatch->specInput->getStructSize();
+    // A single-pixel probe needs only one padded CUDA batch and keeps the
+    // renderer's normal window size. Bulk diagnostic readers opt into full I/O.
+    auto source = mpRenderBatch;
+    uint32_t localRow = index;
+    if (source->ioChunks != 1)
+    {
+        ShaderVar reflection = mpRandomSmooth->getRootVar();
+        source = std::make_shared<RayBatchBuffer>(mpDevice, reflection, kModelBatchAlign, mNumClusters,
+            "DiagnosticPixel", false, false, true);
+        replayDiagnosticSpecRows(*source, index, 1);
+        localRow = 0;
+    }
+    const uint32_t stride = source->specInput->getStructSize();
     std::vector<uint8_t> input(stride);
-    ctx->readBuffer(mpRenderBatch->specInput.get(), input.data(), size_t(index) * stride, stride);
+    ctx->readBuffer(source->specInput.get(), input.data(), size_t(localRow) * stride, stride);
     result["input_bytes"] = input;
     result["input_fp16"] = bool(NCR_USE_FP16);
     result["input_stride"] = stride;
@@ -2855,8 +3241,9 @@ std::string NeuralRadiosity::inspectRenderPixel(uint32_t x, uint32_t y)
     const auto bounds = mpScene->getSceneBounds();
     result["bounds_min"] = {bounds.minPoint.x, bounds.minPoint.y, bounds.minPoint.z};
     result["bounds_max"] = {bounds.maxPoint.x, bounds.maxPoint.y, bounds.maxPoint.z};
-    std::vector<float> prediction(mpRenderBatch->specColor->getStructSize() / sizeof(float));
-    ctx->readBuffer(mpRenderBatch->specColor.get(), prediction.data(), size_t(index) * mpRenderBatch->specColor->getStructSize(), prediction.size() * sizeof(float));
+    const uint32_t outputStride = source->specColor->getStructSize();
+    std::vector<float> prediction(outputStride / sizeof(float));
+    ctx->readBuffer(source->specColor.get(), prediction.data(), size_t(localRow) * outputStride, outputStride);
     result["prediction"] = prediction;
     if (useClusterReuse() && mClusterHistoryValid)
     {

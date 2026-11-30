@@ -20,6 +20,12 @@
 // property and the UI "Enable" box). 0 = per-frame K-Means cone trace.
 #define NCR_ENABLE_CLUSTER_REUSE 1
 
+// Serialized VCD action IDs, shared by the UI and both screen trace paths.
+#define NCR_VCD_CLEAR 1u
+#define NCR_VCD_SHORTEN 2u
+#define NCR_VCD_UNLOCK 3u
+#define NCR_VCD_ADJUST_THRESHOLDS 4u
+
 // Primary hash grid. Startup options; changing these creates a new model.
 #define NCR_N_LEVELS 6
 #define NCR_N_FEATURES_PER_LEVEL 2
