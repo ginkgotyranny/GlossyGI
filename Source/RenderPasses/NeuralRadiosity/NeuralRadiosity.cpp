@@ -58,6 +58,7 @@ namespace
     const std::string kSpecPrimaryFile = "RenderPasses/NeuralRadiosity/SpecPrimary.cs.slang";
     const std::string kClusterReprojectFile = "RenderPasses/NeuralRadiosity/ClusterReproject.cs.slang";
     const std::string kConeTraceScreenFile = "RenderPasses/NeuralRadiosity/ConeTraceScreen.cs.slang";
+    const std::string kMirrorAlbedoHalfFile = "RenderPasses/NeuralRadiosity/MirrorAlbedoHalf.cs.slang";
     const std::string kClusterSpatialReuseFile = "RenderPasses/NeuralRadiosity/ClusterSpatialReuse.cs.slang";
     const std::string kPrefiltEnvCubemapFile = "RenderPasses/NeuralRadiosity/PrefiltEnvCubemap.slang";
 
@@ -139,6 +140,7 @@ namespace
     const char kEnableIsolatedHighlightFilter[] = "enableIsolatedHighlightFilter";
     const char kEnableFXAA[] = "enableFXAA";
     const char kEnableMirrorAlbedo[] = "enableMirrorAlbedo";
+    const char kMirrorAlbedoHalfRes[] = "mirrorAlbedoHalfRes";
     const char kEnvColorEncoding[] = "envColorEncoding";
     const char kUseNEE[] = "useNEE";
     const char kDiffTrainOnGlossy[] = "diffTrainOnGlossy";
@@ -265,6 +267,7 @@ static void regNeuralRadiosity(pybind11::module& m)
     pass.def("setReflectionParallax", &NeuralRadiosity::setReflectionParallax);
     pass.def_property("clusterMode", &NeuralRadiosity::getClusterMode, &NeuralRadiosity::setClusterMode);
     pass.def_property("clusterCompactFixedDepths", &NeuralRadiosity::getCompactFixedDepths, &NeuralRadiosity::setCompactFixedDepths);
+    pass.def_property("mirrorAlbedoHalfRes", &NeuralRadiosity::getMirrorAlbedoHalfRes, &NeuralRadiosity::setMirrorAlbedoHalfRes);
     pass.def("setClusterTrackingMode", &NeuralRadiosity::setClusterTrackingMode);
     pass.def_property("clusterFixedDirections", &NeuralRadiosity::getClusterFixedDirections, &NeuralRadiosity::setClusterFixedDirections);
     pass.def("getDiagnosticClusterHistory", &NeuralRadiosity::getDiagnosticClusterHistory);
@@ -329,6 +332,8 @@ NeuralRadiosity::NeuralRadiosity(ref<Device> pDevice, const Properties& props) :
             mEnableFXAA = value;
         else if (key == kEnableMirrorAlbedo)
             mEnableMirrorAlbedo = value;
+        else if (key == kMirrorAlbedoHalfRes)
+            mMirrorAlbedoHalfRes = value;
         else if (key == kEnvColorEncoding)
             mEnvColorEncoding = value;
         else if (key == kUseNEE)
@@ -605,6 +610,7 @@ Properties NeuralRadiosity::getProperties() const
     props[kEnableIsolatedHighlightFilter] = mEnableIsolatedHighlightFilter;
     props[kEnableFXAA] = mEnableFXAA;
     props[kEnableMirrorAlbedo] = mEnableMirrorAlbedo;
+    props[kMirrorAlbedoHalfRes] = mMirrorAlbedoHalfRes;
     props[kEnvColorEncoding] = mEnvColorEncoding;
     props[kUseNEE] = mUseNEE;
     props[kDiffTrainOnGlossy] = mDiffTrainOnGlossy;
@@ -943,6 +949,14 @@ void NeuralRadiosity::renderUI(Gui::Widgets& widget)
     {
         inputs.checkbox("Mirror Albedo", mEnableMirrorAlbedo);
         inputs.tooltip("Trace one mirror ray: ordinary surfaces use albedo; emissive surfaces use -log(1 + emission).");
+        if (mEnableMirrorAlbedo)
+        {
+            if (inputs.checkbox("Mirror Albedo Half Resolution", mMirrorAlbedoHalfRes)) mVarsChanged = true;
+            inputs.tooltip(
+                "Render path with specular clusters: one mirror ray per 2x2 pixel block instead of one per specular pixel,\n"
+                "interpolated along surfaces. Training samples always trace their own mirror ray."
+            );
+        }
         {
             static const Gui::DropdownList kEnvEncodings = {{0, "Linear"}, {1, "Signed log"}, {2, "Log"}};
             inputs.dropdown("Env Color Encoding", kEnvEncodings, mEnvColorEncoding);
@@ -1149,6 +1163,7 @@ void NeuralRadiosity::setScene(RenderContext* pRenderContext, const ref<Scene>& 
     mpSpecPrimary = nullptr;
     mpClusterReproject = nullptr;
     mpConeTraceScreen = nullptr;
+    mpMirrorAlbedoHalfPass = nullptr;
     mpClusterSpatialReuse = nullptr;
     mpResolvePass = nullptr;
     mpPostFilterPass = nullptr;
@@ -1335,6 +1350,7 @@ void NeuralRadiosity::render(RenderContext* pRenderContext, const RenderData& re
         // The first compaction populated the full source map. Advance all
         // histories once, before any window overwrites the previous color.
         clusterReuse(pRenderContext, renderData);
+        if (mEnableMirrorAlbedo && mpMirrorAlbedoHalf) mirrorAlbedoHalfPass(pRenderContext, renderData);
 
         const uint32_t total = batch.specSize + batch.diffSize;
         uint32_t begin = 0;
@@ -2086,6 +2102,28 @@ void NeuralRadiosity::coneTraceScreenPass(RenderContext* pRenderContext, const R
     executePass(pRenderContext, mpConeTraceScreen, "ConeTraceScreen", uint3(mpRenderBatch->specSize, 1, 1));
 }
 
+void NeuralRadiosity::mirrorAlbedoHalfPass(RenderContext* pRenderContext, const RenderData& renderData)
+{
+    FALCOR_PROFILE(pRenderContext, "MirrorAlbedoHalf");
+
+    ShaderVar var = mpMirrorAlbedoHalfPass->getRootVar();
+    const auto name = "gMirrorAlbedoHalf";
+    var[name]["frameDim"] = mFrameDim;
+    var[name]["envColorEncoding"] = mEnvColorEncoding;
+
+    var["specActive"] = mpRenderBatch->specActive;
+    var["gPos"] = renderData.getTexture(kOutputPos);
+    var["gDir"] = renderData.getTexture(kOutputDir);
+    var["gNormal"] = renderData.getTexture(kOutputNormal);
+    var["gRoughness"] = renderData.getTexture(kOutputRoughness);
+    var["mirrorAlbedo"] = mpMirrorAlbedoHalf;
+
+    bindPrefiltEnv(var);
+    mpScene->bindShaderDataForRaytracing(pRenderContext, var["gScene"]);
+
+    executePass(pRenderContext, mpMirrorAlbedoHalfPass, "MirrorAlbedoHalf", uint3((mFrameDim + 1u) / 2u, 1));
+}
+
 void NeuralRadiosity::clusterSpatialReusePass(RenderContext* pRenderContext, const RenderData& renderData, const RenderIOWindow& window)
 {
     FALCOR_PROFILE(pRenderContext, "ClusterSpatialReuse");
@@ -2110,6 +2148,8 @@ void NeuralRadiosity::clusterSpatialReusePass(RenderContext* pRenderContext, con
     var[name]["enableSpatialReuse"] = !mStandaloneFDCT && mEnableClusterSpatialReuse ? 1u : 0u;
     var[name]["diagnosticLegacyReuse"] = mDiagnosticSpatialReuseLegacy ? 1u : 0u;
     var[name]["enableMirrorAlbedo"] = mEnableMirrorAlbedo ? 1u : 0u;
+    var[name]["mirrorAlbedoHalfRes"] = mpMirrorAlbedoHalf ? 1u : 0u;
+    var["mirrorAlbedo"] = mpMirrorAlbedoHalf;
     var[name]["envColorEncoding"] = mEnvColorEncoding;
     var[name]["numTaps"] = mClusterNumTaps;
     var[name]["gatherRadiusScale"] = mClusterGatherRadiusScale;
@@ -2441,6 +2481,18 @@ void NeuralRadiosity::updatePrograms(RenderContext* pRenderContext, const Render
         mpSampleGenerator->bindShaderData(var);
     }
 
+    if (!mpMirrorAlbedoHalfPass)
+    {
+        ProgramDesc desc = baseDesc;
+        desc.addShaderLibrary(kMirrorAlbedoHalfFile).csEntry("main");
+
+        mpMirrorAlbedoHalfPass = ComputePass::create(mpDevice, desc, defines, true);
+
+        // Bind static resources
+        ShaderVar var = mpMirrorAlbedoHalfPass->getRootVar();
+        mpScene->bindShaderDataForRaytracing(pRenderContext, var["gScene"]);
+    }
+
     if (!mpClusterSpatialReuse)
     {
         ProgramDesc desc = baseDesc;
@@ -2646,6 +2698,18 @@ void NeuralRadiosity::prepareResources(RenderContext* pRenderContext, const Rend
 
             clearRenderTemporalHistory(pRenderContext);
         }
+    }
+
+    const uint2 mirrorDim = (mFrameDim + 1u) / 2u;
+    if (!mEnableRenderSpecTemporalReuse || !mMirrorAlbedoHalfRes)
+        mpMirrorAlbedoHalf = nullptr;
+    else if (!mpMirrorAlbedoHalf || mpMirrorAlbedoHalf->getWidth() != mirrorDim.x || mpMirrorAlbedoHalf->getHeight() != mirrorDim.y)
+    {
+        // Half precision is what the network input stores.
+        mpMirrorAlbedoHalf = mpDevice->createTexture2D(
+            mirrorDim.x, mirrorDim.y, ResourceFormat::RGBA16Float, 1, 1, nullptr,
+            ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess);
+        mpMirrorAlbedoHalf->setName("NeuralRadiosity.MirrorAlbedoHalf");
     }
 
     if (!mpRenderTempColor ||
@@ -3102,6 +3166,7 @@ std::string NeuralRadiosity::getMemoryBreakdown() const
         {"previous_gbuffer", textureBytes(mpPrevPos) + textureBytes(mpPrevDir) + textureBytes(mpPrevNormal)},
         {"color_scratch", textureBytes(mpRenderTempColor) + textureBytes(mpPostFilterTempColor)},
         {"fixed_depths", bytes(mpClusterMotionDepths) + bytes(mpPreviousFixedDepths)},
+        {"mirror_albedo", textureBytes(mpMirrorAlbedoHalf)},
         {"env_cubemap", textureBytes(mpPrefiltEnvCubemap)}, {"fixed_depth_scale", mFixedDepthScale}}.dump();
 }
 

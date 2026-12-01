@@ -6,7 +6,7 @@
 // NUM_CLUSTERS, OUTPUT_DIM and USE_FP16 remain build-time layout contracts.
 
 // Sampling. Train/render ray counts are selected at runtime by the pass.
-#define NCR_NUM_SPEC_RAYS_TRAIN 32
+#define NCR_NUM_SPEC_RAYS_TRAIN 8
 #define NCR_NUM_SPEC_RAYS_RENDER 32
 #define NCR_NUM_KMEANS_ITERS_TRAIN 10
 #define NCR_NUM_KMEANS_ITERS_RENDER 3
@@ -19,6 +19,10 @@
 // Render-path spatiotemporal cluster reuse (default of the "enableTemporalSpecReuse"
 // property and the UI "Enable" box). 0 = per-frame K-Means cone trace.
 #define NCR_ENABLE_CLUSTER_REUSE 1
+
+// Mirror Albedo on that path: one mirror ray per 2x2 pixel block ("mirrorAlbedoHalfRes"),
+// 0 = one per specular pixel. Training samples always trace their own.
+#define NCR_MIRROR_ALBEDO_HALF_RES 1
 
 // Serialized VCD action IDs, shared by the UI and both screen trace paths.
 #define NCR_VCD_CLEAR 1u

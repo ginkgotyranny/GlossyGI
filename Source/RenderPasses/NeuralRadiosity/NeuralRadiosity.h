@@ -336,6 +336,12 @@ public:
     bool getCompactFixedDepths() const { return mCompactFixedDepths; }
     void setCompactFixedDepths(bool enabled);
     void setClusterFixedDirections(bool enabled);
+    bool getMirrorAlbedoHalfRes() const { return mMirrorAlbedoHalfRes; }
+    void setMirrorAlbedoHalfRes(bool enabled)
+    {
+        mMirrorAlbedoHalfRes = enabled;
+        mVarsChanged = true;
+    }
     void setReflectionParallax(bool enabled)
     {
         if (mReflectionParallax != enabled) clearHistory();
@@ -543,6 +549,7 @@ private:
     void clusterReuse(RenderContext* pRenderContext, const RenderData& renderData);
     void clusterReprojectPass(RenderContext* pRenderContext, const RenderData& renderData);
     void coneTraceScreenPass(RenderContext* pRenderContext, const RenderData& renderData);
+    void mirrorAlbedoHalfPass(RenderContext* pRenderContext, const RenderData& renderData);
     void clusterSpatialReusePass(RenderContext* pRenderContext, const RenderData& renderData, const RenderIOWindow& window);
     void savePrevGBuffer(RenderContext* pRenderContext, const RenderData& renderData);
     bool useClusterReuse() const;
@@ -595,6 +602,9 @@ private:
     float mSpecularRoughnessThreshold = NCR_SPECULAR_ROUGHNESS_THRESHOLD;
     /// Replace the specular environment color with mirror-hit albedo or signed-log emission.
     bool mEnableMirrorAlbedo = true;
+    /// Render path with cluster reuse: trace the mirror rays once per 2x2 pixel block (MirrorAlbedoHalf.cs.slang).
+    /// Training samples and the K-Means render path keep one mirror ray per sample.
+    bool mMirrorAlbedoHalfRes = NCR_MIRROR_ALBEDO_HALF_RES != 0;
     /// kEnvColorEncoding* in MirrorAlbedo.slang: how a mirror miss enters the shared
     /// env/albedo channels. 1 = signed log, which keeps 10-1000 sky radiance and [0, 1]
     /// albedo on comparable scales. Emissive hits always use signed-log emission.
@@ -821,6 +831,8 @@ private:
     ref<Texture> mpPrevNormal;
 
     ref<Buffer> mpPrevSpecActive;
+    /// Mirror albedo of every 2x2 pixel block, null with mMirrorAlbedoHalfRes off.
+    ref<Texture> mpMirrorAlbedoHalf;
 
     // Scene & Compute Passes
     ref<Scene> mpScene;
@@ -839,6 +851,7 @@ private:
     ref<ComputePass> mpSpecPrimary;
     ref<ComputePass> mpClusterReproject;
     ref<ComputePass> mpConeTraceScreen;
+    ref<ComputePass> mpMirrorAlbedoHalfPass;
     ref<ComputePass> mpClusterSpatialReuse;
     ref<ComputePass> mpPrefiltEnvInitPass;
     ref<ComputePass> mpPrefiltEnvDownsamplePass;

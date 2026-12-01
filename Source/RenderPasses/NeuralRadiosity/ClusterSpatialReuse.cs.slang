@@ -45,6 +45,9 @@ RWTexture2D<float4> gDir;
 RWTexture2D<float4> gNormal;
 RWTexture2D<float> gRoughness;
 
+/// MirrorAlbedoHalf's result: rgb = encoded reflected color, a = the traced pixel of the 2x2 block (-1: none).
+Texture2D<float4> mirrorAlbedo;
+
 // Cluster history (read only here).
 StructuredBuffer<SpecClusterHistory> clusterHistory;
 #if CLUSTER_FIXED_RAYS
@@ -78,6 +81,8 @@ struct ClusterSpatialReuse
     uint diagnosticLegacyReuse = 0;
     /// 0 keeps the environment color and skips the mirror ray.
     uint enableMirrorAlbedo = 1;
+    /// Nonzero: mirror rays were traced once per 2x2 pixel block (mirrorAlbedo).
+    uint mirrorAlbedoHalfRes = 0;
     /// kEnvColorEncoding* in MirrorAlbedo.slang.
     uint envColorEncoding = 1;
     /// Number of taps on the gather ring.
@@ -121,6 +126,69 @@ struct ClusterSpatialReuse
         const float footprint = max(max(pixelFootprint(pos), pixelFootprint(tapPos)), epsScene);
         const float planeWeight = 1.f - smoothstep(1.f, 2.f, planeDistance / footprint);
         return widthWeight * normalWeight * planeWeight;
+    }
+
+    /** Reflected color from the half-resolution trace.
+
+        A traced pixel keeps its own value, the others interpolate the traced pixels
+        around them on the same surface. The channels hold an albedo (a surface was hit)
+        or a negated log radiance (emitter, sky). A blend of the two is neither, so the
+        larger group is used alone. Without a compatible neighbour the pixel takes the
+        value of the most similar surface among the 3x3 blocks around it.
+    */
+    float3 gatherMirrorAlbedo(const uint2 pixel, const float3 pos, const float3 normal, const float roughness)
+    {
+        const int2 blockDim = int2((frameDim + 1u) / 2u);
+        const int2 own = int2(pixel / 2u);
+        const int2 side = 2 * int2(pixel & 1u) - 1;
+
+        float4 surfaces = float4(0.f);
+        float4 radiance = float4(0.f);
+        for (uint i = 0; i < 4; ++i)
+        {
+            const int2 block = own + side * int2(i & 1u, i >> 1u);
+            if (any(block < 0) || any(block >= blockDim)) continue;
+            const float4 value = mirrorAlbedo[uint2(block)];
+            if (value.w < 0.f) continue;
+
+            const uint traced = uint(value.w);
+            const uint2 tap = uint2(block) * 2u + uint2(traced & 1u, traced >> 1u);
+            if (all(tap == pixel)) return value.xyz;
+
+            const float2 tent = max(1.f - 0.5f * abs(float2(tap) - float2(pixel)), 0.f);
+            if (tent.x * tent.y <= 0.f) continue;
+            // What a mirror ray meets does not depend on the roughness, only on position and normal.
+            const float weight = tent.x * tent.y *
+                tapCompatibility(pos, normal, roughness, gPos[tap].xyz, normalize(gNormal[tap].xyz), roughness);
+            if (any(value.xyz < 0.f)) radiance += weight * float4(value.xyz, 1.f);
+            else surfaces += weight * float4(value.xyz, 1.f);
+        }
+
+        const float4 sum = surfaces.w >= radiance.w ? surfaces : radiance;
+        if (sum.w > 1e-3f) return sum.xyz / sum.w;
+
+        float3 best = mirrorAlbedo[uint2(own)].xyz;
+        float bestScore = -FLT_MAX;
+        for (uint i = 0; i < 9; ++i)
+        {
+            const int2 block = own + int2(i % 3u, i / 3u) - 1;
+            if (any(block < 0) || any(block >= blockDim)) continue;
+            const float4 value = mirrorAlbedo[uint2(block)];
+            if (value.w < 0.f) continue;
+
+            const uint traced = uint(value.w);
+            const uint2 tap = uint2(block) * 2u + uint2(traced & 1u, traced >> 1u);
+            const float3 tapNormal = normalize(gNormal[tap].xyz);
+            const float3 delta = gPos[tap].xyz - pos;
+            const float planeDistance = max(abs(dot(delta, normal)), abs(dot(delta, tapNormal)));
+            const float score = dot(normal, tapNormal) - 0.1f * planeDistance / max(pixelFootprint(pos), epsScene);
+            if (score > bestScore)
+            {
+                bestScore = score;
+                best = value.xyz;
+            }
+        }
+        return best;
     }
 
     // At a moving contour one retained hit can carry most of a short history's
@@ -361,10 +429,18 @@ struct ClusterSpatialReuse
             );
         }
 
-        const float3 envColor = gPrefiltEnv.valid != 0 ? gPrefiltEnv.eval(reflectDir, roughness) :
-            (gPrefiltEnv.fallbackValid != 0 ? gScene.envMap.eval(reflectDir) : float3(0.f));
-
-        writeSpecPrimaryOutput(specInput, idx, pos, sampleMirrorAlbedo(pos, reflectDir, envColor, enableMirrorAlbedo, envColorEncoding), bboxMin, bboxMax);
+        float3 reflected;
+        if (enableMirrorAlbedo != 0 && mirrorAlbedoHalfRes != 0)
+        {
+            reflected = gatherMirrorAlbedo(pixel, pos, normal, roughness);
+        }
+        else
+        {
+            const float3 envColor = gPrefiltEnv.valid != 0 ? gPrefiltEnv.eval(reflectDir, roughness) :
+                (gPrefiltEnv.fallbackValid != 0 ? gScene.envMap.eval(reflectDir) : float3(0.f));
+            reflected = sampleMirrorAlbedo(pos, reflectDir, envColor, enableMirrorAlbedo, envColorEncoding);
+        }
+        writeSpecPrimaryOutput(specInput, idx, pos, reflected, bboxMin, bboxMax);
     }
 }
 
