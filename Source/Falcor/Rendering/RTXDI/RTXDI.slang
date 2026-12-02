@@ -163,7 +163,10 @@ extension RTXDI
         sd.viewDepth = distance(gScene.camera.getPosition(), position);
 
         float diffuseWeight = luminance(diffuse);
-        float specularWeight = luminance(specular);
+        // The BSDF's F90 is 1, so a surface with F0 = 0 (index of refraction 1) still reflects at grazing angles. A weight
+        // of zero would drop the specular lobe from the target function and from BRDF sampling: its highlights would
+        // then rest on rare, very bright samples.
+        float specularWeight = max(luminance(specular), 0.02f);
         float sumWeights = diffuseWeight + specularWeight;
         float diffuseProb = sumWeights < 1e-7f ? 1.f : (diffuseWeight / sumWeights);
 

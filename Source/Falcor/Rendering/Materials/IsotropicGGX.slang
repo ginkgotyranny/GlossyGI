@@ -278,9 +278,10 @@ float3 approxSpecularIntegralGGX(float3 specularReflectance, float alpha, float 
     float bias = dot(mul(M1, X.xy), Y.xy) * rcp(dot(mul(M2, X.xyw), Y.xyw));
     float scale = dot(mul(M3, X.xy), Y.xy) * rcp(dot(mul(M4, X.xzw), Y.xyw));
 
-    // This is a hack for specular reflectance of 0
-    float specularReflectanceLuma = dot(specularReflectance, float3(1.f / 3.f));
-    bias *= saturate(specularReflectanceLuma * 50.0f);
+    // The fit's original code fades the bias (the F90 term) out below a specular reflectance of 0.02. Falcor's BSDFs use
+    // F90 = 1 for every F0, so a surface with F0 = 0 (index of refraction 1) still reflects at grazing angles, and the
+    // bias is its whole reflectance. Without it NRD demodulates such highlights by its minimum reflectance, and its
+    // maximum intensity cuts them off.
 
     return mad(specularReflectance, max(0.0, scale), max(0.0, bias));
 }
