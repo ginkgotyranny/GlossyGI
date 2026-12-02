@@ -33,6 +33,7 @@
 #include "RenderPasses/Shared/Denoising/NRDConstants.slang"
 
 #include <cstdio>
+#include <cstring>
 
 namespace
 {
@@ -921,11 +922,13 @@ void NRDPass::createPipelines()
 #if FALCOR_HAS_D3D12
 void NRDPass::createD3D12Pipelines()
 {
+    mD3D12PipelineStates.clear();
     mpPasses.clear();
     mpCachedProgramKernels.clear();
     mpCSOs.clear();
     mCBVSRVUAVdescriptorSetLayouts.clear();
     mpRootSignatures.clear();
+    uint32_t compiledDxilCount = 0;
 
     // Get denoiser desc for currently initialized denoiser implementation.
     const nrd::DenoiserDesc& denoiserDesc = nrd::GetDenoiserDesc(*mpDenoiser);
@@ -982,6 +985,34 @@ void NRDPass::createD3D12Pipelines()
 
         mpRootSignatures.push_back(pRootSig);
 
+        // NRD's shaders compiled to DXIL by DXC at build time, as NRD's own build does, with the octahedral normal encoding
+        // (see CMakeLists.txt).
+#ifdef NRDPASS_DXIL_DIR
+        {
+            const std::filesystem::path path =
+                getRuntimeDirectory() / NRDPASS_DXIL_DIR / (std::string(nrdPipelineDesc.shaderFileName) + ".dxil");
+            if (std::filesystem::exists(path))
+            {
+                const std::string bytecode = readFile(path);
+                D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc = {};
+                psoDesc.pRootSignature = pRootSig->getApiHandle().GetInterfacePtr();
+                psoDesc.CS = {bytecode.data(), bytecode.size()};
+                ID3D12Device* pD3D12Device = mpDevice->getNativeHandle().as<ID3D12Device*>();
+                ID3D12PipelineStatePtr pPipelineState;
+                const HRESULT hr = pD3D12Device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&pPipelineState));
+                FALCOR_CHECK(SUCCEEDED(hr), "NRDPass: CreateComputePipelineState failed for '{}' (HRESULT 0x{:08x}).", path, uint32_t(hr));
+                mD3D12PipelineStates.push_back(pPipelineState);
+                mpPasses.push_back(nullptr);
+                mpCachedProgramKernels.push_back(nullptr);
+                mpCSOs.push_back(nullptr);
+                compiledDxilCount++;
+                continue;
+            }
+            logWarning("NRDPass: '{}' is missing; this NRD pass compiles NRD's HLSL with Slang.", path);
+        }
+#endif
+        mD3D12PipelineStates.push_back(nullptr);
+
         // Create Compute PSO for the NRD pass.
         {
             std::string shaderFileName = "nrd/Shaders/Source/" + std::string(nrdPipelineDesc.shaderFileName) + ".hlsl";
@@ -1011,6 +1042,9 @@ void NRDPass::createD3D12Pipelines()
             mpCSOs.push_back(pCSO);
         }
     }
+
+    if (compiledDxilCount > 0)
+        logInfo("NRDPass: {} of {} NRD pipelines use the DXIL compiled with octahedral normals.", compiledDxilCount, denoiserDesc.pipelineNum);
 }
 #endif
 
@@ -1027,13 +1061,55 @@ void NRDPass::createVulkanPipelines()
     const uint32_t constantBufferOffset = libraryDesc.spirvBindingOffsets.constantBufferOffset;
     const uint32_t storageTextureOffset = libraryDesc.spirvBindingOffsets.storageTextureAndBufferOffset;
 
+    // NRD's shaders compiled at build time with the octahedral normal encoding Falcor writes (see CMakeLists.txt; the
+    // SPIR-V embedded in the Windows NRD.dll reads UNORM normals). Used if NRD binds at the offsets they were compiled for.
+#ifdef NRDPASS_SPIRV_DIR
+    const std::filesystem::path compiledSpirvDir = getRuntimeDirectory() / NRDPASS_SPIRV_DIR;
+    bool useCompiledSpirv = samplerOffset == NRDPASS_SPIRV_SAMPLER_OFFSET && textureOffset == NRDPASS_SPIRV_TEXTURE_OFFSET &&
+                            constantBufferOffset == NRDPASS_SPIRV_CONSTANT_BUFFER_OFFSET &&
+                            storageTextureOffset == NRDPASS_SPIRV_STORAGE_OFFSET;
+    if (!useCompiledSpirv)
+        logWarning(
+            "NRDPass: NRD binds SPIR-V at offsets {}/{}/{}/{}, not at the ones '{}' was compiled for; using NRD's embedded SPIR-V, "
+            "which expects UNORM normals.",
+            samplerOffset,
+            textureOffset,
+            constantBufferOffset,
+            storageTextureOffset,
+            compiledSpirvDir
+        );
+#else
+    const bool useCompiledSpirv = false;
+#endif
+    uint32_t compiledSpirvCount = 0;
+
     mVkPipelines.reserve(denoiserDesc.pipelineNum);
 
     for (uint32_t i = 0; i < denoiserDesc.pipelineNum; i++)
     {
         const nrd::PipelineDesc& nrdPipelineDesc = denoiserDesc.pipelines[i];
+
+        std::vector<uint32_t> compiledSpirv;
+#ifdef NRDPASS_SPIRV_DIR
+        if (useCompiledSpirv)
+        {
+            const std::filesystem::path path = compiledSpirvDir / (std::string(nrdPipelineDesc.shaderFileName) + ".spv");
+            if (std::filesystem::exists(path))
+            {
+                const std::string bytes = readFile(path);
+                FALCOR_CHECK(bytes.size() >= 20 && bytes.size() % 4 == 0, "NRDPass: '{}' is not a SPIR-V module.", path);
+                compiledSpirv.resize(bytes.size() / 4);
+                std::memcpy(compiledSpirv.data(), bytes.data(), bytes.size());
+                compiledSpirvCount++;
+            }
+            else
+            {
+                logWarning("NRDPass: '{}' is missing; this NRD pass uses NRD's embedded SPIR-V, which expects UNORM normals.", path);
+            }
+        }
+#endif
         FALCOR_CHECK(
-            nrdPipelineDesc.computeShaderSPIRV.bytecode && nrdPipelineDesc.computeShaderSPIRV.size > 0,
+            !compiledSpirv.empty() || (nrdPipelineDesc.computeShaderSPIRV.bytecode && nrdPipelineDesc.computeShaderSPIRV.size > 0),
             "NRDPass: Missing SPIR-V bytecode for NRD pipeline '{}'.",
             nrdPipelineDesc.shaderFileName
         );
@@ -1101,8 +1177,16 @@ void NRDPass::createVulkanPipelines()
 
         VkShaderModuleCreateInfo shaderModuleInfo = {};
         shaderModuleInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-        shaderModuleInfo.codeSize = nrdPipelineDesc.computeShaderSPIRV.size;
-        shaderModuleInfo.pCode = static_cast<const uint32_t*>(nrdPipelineDesc.computeShaderSPIRV.bytecode);
+        if (!compiledSpirv.empty())
+        {
+            shaderModuleInfo.codeSize = compiledSpirv.size() * sizeof(uint32_t);
+            shaderModuleInfo.pCode = compiledSpirv.data();
+        }
+        else
+        {
+            shaderModuleInfo.codeSize = nrdPipelineDesc.computeShaderSPIRV.size;
+            shaderModuleInfo.pCode = static_cast<const uint32_t*>(nrdPipelineDesc.computeShaderSPIRV.bytecode);
+        }
         FALCOR_VK_CALL(vkCreateShaderModule(mVkDevice, &shaderModuleInfo, nullptr, &vkPipeline.shaderModule));
 
         VkPipelineShaderStageCreateInfo shaderStageInfo = {};
@@ -1119,6 +1203,11 @@ void NRDPass::createVulkanPipelines()
 
         mVkPipelines.push_back(vkPipeline);
     }
+
+    if (useCompiledSpirv)
+        logInfo(
+            "NRDPass: {} of {} NRD pipelines use the SPIR-V compiled with octahedral normals.", compiledSpirvCount, denoiserDesc.pipelineNum
+        );
 
     std::vector<VkDescriptorPoolSize> poolSizes;
     if (denoiserDesc.descriptorSetDesc.staticSamplerMaxNum > 0)
@@ -1148,6 +1237,13 @@ void NRDPass::createVulkanPipelines()
 void NRDPass::releaseBackendResources()
 {
 #if FALCOR_HAS_D3D12
+    // Raw pipeline states are not released through Falcor's deferred release: wait until the GPU no longer uses them.
+    bool hasD3D12PipelineStates = false;
+    for (const auto& pPipelineState : mD3D12PipelineStates)
+        hasD3D12PipelineStates = hasD3D12PipelineStates || pPipelineState;
+    if (hasD3D12PipelineStates && mpDevice)
+        mpDevice->wait();
+    mD3D12PipelineStates.clear();
     mpPasses.clear();
     mpCachedProgramKernels.clear();
     mpCSOs.clear();
@@ -1565,27 +1661,32 @@ void NRDPass::dispatchD3D12(RenderContext* pRenderContext, const RenderData& ren
     mpSamplersDescriptorSet->bindForCompute(pRenderContext, mpRootSignatures[dispatchDesc.pipelineIndex].get(), 0);
     CBVSRVUAVDescriptorSet->bindForCompute(pRenderContext, mpRootSignatures[dispatchDesc.pipelineIndex].get(), 1);
 
-    // Set pipeline state.
-    ref<ComputePass> pPass = mpPasses[dispatchDesc.pipelineIndex];
-    ref<Program> pProgram = pPass->getProgram();
-    ref<const ProgramKernels> pProgramKernels = pProgram->getActiveVersion()->getKernels(mpDevice.get(), pPass->getVars().get());
-
-    // Check if anything changed.
-    bool newProgram = (pProgramKernels.get() != mpCachedProgramKernels[dispatchDesc.pipelineIndex].get());
-    if (newProgram)
+    // Set pipeline state: the one made from the build-time DXIL, else the Slang-compiled one.
+    ID3D12PipelineState* pPipelineState = mD3D12PipelineStates[dispatchDesc.pipelineIndex];
+    if (!pPipelineState)
     {
-        mpCachedProgramKernels[dispatchDesc.pipelineIndex] = pProgramKernels;
+        ref<ComputePass> pPass = mpPasses[dispatchDesc.pipelineIndex];
+        ref<Program> pProgram = pPass->getProgram();
+        ref<const ProgramKernels> pProgramKernels =
+            pProgram->getActiveVersion()->getKernels(mpDevice.get(), pPass->getVars().get());
 
-        ComputeStateObjectDesc desc;
-        desc.pProgramKernels = pProgramKernels;
-        desc.pD3D12RootSignatureOverride = mpRootSignatures[dispatchDesc.pipelineIndex];
+        // Check if anything changed.
+        bool newProgram = (pProgramKernels.get() != mpCachedProgramKernels[dispatchDesc.pipelineIndex].get());
+        if (newProgram)
+        {
+            mpCachedProgramKernels[dispatchDesc.pipelineIndex] = pProgramKernels;
 
-        ref<ComputeStateObject> pCSO = mpDevice->createComputeStateObject(desc);
-        mpCSOs[dispatchDesc.pipelineIndex] = pCSO;
+            ComputeStateObjectDesc desc;
+            desc.pProgramKernels = pProgramKernels;
+            desc.pD3D12RootSignatureOverride = mpRootSignatures[dispatchDesc.pipelineIndex];
+
+            ref<ComputeStateObject> pCSO = mpDevice->createComputeStateObject(desc);
+            mpCSOs[dispatchDesc.pipelineIndex] = pCSO;
+        }
+        pPipelineState = mpCSOs[dispatchDesc.pipelineIndex]->getNativeHandle().as<ID3D12PipelineState*>();
     }
     ID3D12GraphicsCommandList* pCommandList =
         pRenderContext->getLowLevelData()->getCommandBufferNativeHandle().as<ID3D12GraphicsCommandList*>();
-    ID3D12PipelineState* pPipelineState = mpCSOs[dispatchDesc.pipelineIndex]->getNativeHandle().as<ID3D12PipelineState*>();
 
     pCommandList->SetPipelineState(pPipelineState);
 

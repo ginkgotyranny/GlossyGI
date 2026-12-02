@@ -33,6 +33,7 @@
 #include "Core/API/Shared/D3D12DescriptorSet.h"
 #include "Core/API/Shared/D3D12RootSignature.h"
 #include "Core/API/Shared/D3D12ConstantBufferView.h"
+#include "Core/API/Shared/D3D12Handles.h"
 #endif
 #include "RenderGraph/RenderPassHelpers.h"
 
@@ -45,6 +46,10 @@
 #include <array>
 
 using namespace Falcor;
+
+#if FALCOR_HAS_D3D12
+FALCOR_MAKE_SMART_COM_PTR(ID3D12PipelineState);
+#endif
 
 class NRDPass : public RenderPass
 {
@@ -124,6 +129,9 @@ private:
     std::vector<ref<const ProgramKernels>> mpCachedProgramKernels;
     std::vector<ref<ComputeStateObject>> mpCSOs;
     ref<D3D12ConstantBufferView> mpCBV;
+    // Per NRD pipeline: the pipeline state made from NRD's shaders compiled to DXIL at build time (see CMakeLists.txt), or
+    // null where the pipeline uses NRD's HLSL compiled by Slang (mpPasses / mpCSOs).
+    std::vector<ID3D12PipelineStatePtr> mD3D12PipelineStates;
 #endif
 
 #if FALCOR_HAS_VULKAN
