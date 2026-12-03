@@ -33,6 +33,12 @@
 //                                                     to the "previous frame" copies the next frame reprojects from
 //       host <k> clearstats                           cluster reuse: the ray budget's counters (farValidationStats) are
 //                                                     cleared before ConeTraceScreen hands out this frame's rays
+//       host <k> windows <capacity> ... endwindows    cluster reuse: the render batch goes through the networks in
+//                                                     windows of at most <capacity> rows (render()'s loop: CompactPass
+//                                                     from the second window on, ClusterSpatialReuse, the deferred
+//                                                     training step "train lhs" in the first window, "infer render
+//                                                     <specBegin> <specCount> <diffBegin> <diffCount>", ResolvePass).
+//                                                     How many windows there are depends on the frame's counts.
 //     resources:
 //       buffer <id> <bytes> <structSize> <elementCount>                    contents in data/buffer<id>.bin
 //       texture <id> <type> <format> <width> <height> <depth> <mips> <layers>
@@ -726,6 +732,11 @@ void NeuralRadiosity::bakeHost(const std::string& step)
         gBaker->host(step);
 }
 
+bool NeuralRadiosity::bakeRecording() const
+{
+    return gBaker != nullptr;
+}
+
 void NeuralRadiosity::bakeExport(RenderContext* pRenderContext)
 {
     if (!gBaker)
@@ -801,6 +812,20 @@ void NeuralRadiosity::bakeExport(RenderContext* pRenderContext)
         baker.named("cluster.vcdRecovery1", mpVCDRecovery[1]);
         baker.named("cluster.frequencyCounts", mpClusterFrequencyCounts);
         baker.named("cluster.farValidationStats", mpFarValidationStats);
+        // The fixed-direction depth bank of the Rolling modes (kept across frames, updated in place; not
+        // cleared with the history). ClusterRolling with reprojection has a second one and swaps the two
+        // and the lock states every frame, while the history and the recovery pair stay as they are.
+        baker.named("cluster.motionDepths", mpClusterMotionDepths);
+        baker.named("cluster.previousFixedDepths", mpPreviousFixedDepths);
+        baker.record("value cluster.standalone {}", mStandaloneFDCT ? 1 : 0);
+        baker.record("value cluster.reprojection {}", mClusterReprojection ? 1 : 0);
+        baker.record("value cluster.fixedDirections {}", mClusterFixedDirections ? 1 : 0);
+        // execute() also remembers whether the camera moved in the frame before: the frame it stops in
+        // starts the fixed-direction takeover (ClusterReproject's startFixedOnStop), given these switches.
+        baker.record("value cluster.previousViewChanged {}", mPreviousViewChanged ? 1 : 0);
+        baker.record("value cluster.startFixedOnStop {}", mClusterFixedDirections && mEnableClusterRayBudget && mEnableClusterVisibilityCheck &&
+            immediateVCDAction() == NCR_VCD_ADJUST_THRESHOLDS && !mDiagnosticForceShortHistory && !mBrightReflectionRecovery &&
+            mClusterVisibilityResetSamples == 0u ? 1 : 0);
         // What execute() counts on the CPU from frame to frame and hands to ConeTraceScreen and
         // ClusterSpatialReuse as uniforms: the state after this frame, and the switches it depends on.
         baker.record("value cluster.visibilityFrame {}", mClusterVisibilityFrame);

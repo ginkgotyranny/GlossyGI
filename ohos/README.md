@@ -52,6 +52,7 @@ ohos/tools/cluster_compare.py  the cluster-reuse state of a replay against Falco
 ohos/tools/train_check.py      one training step of the replayer against the reference model, stage by stage, and against Falcor
 ohos/tools/train_compare.py    N frames of training in the replayer against N frames of training in Falcor
 ohos/tools/display_check.py    the image the runtime shows (tone mapped, 8-bit) against Falcor's ToneMapper output
+ohos/tools/image_matrix.py     the same frame from several runs (Falcor on D3D12 or Vulkan, the runtime on the PC or the phone), pairwise
 ohos/tools/bake_files.py       the files of a bake the runtime reads (what goes to the phone)
 ohos/tools/bake_scene.py       one command from a scene to a packed bake: runs Falcor, then bake_pack.py; static and
                                anim variants, an animated scene with its track; --all bakes every scene
@@ -328,7 +329,7 @@ that outlives a frame, and it keeps that state the way the pass does:
 |---|---|---|
 | The specular count the passes are dispatched for | `submit(true)` and a readback before the three passes | host step `readcounts render`: submit, wait, read `counts` |
 | History and lock state, two buffers each, swapping roles every frame | `mClusterHistoryWriteIdx ^= 1` and rebinding | the bake names the pairs (`named cluster.history0/1`, `cluster.lockState0/1`); each call that binds them has a second group of descriptor sets with the pair swapped, used in every other frame the passes run |
-| Previous frame's position, direction, normal, roughness and specular mask | `savePrevGBuffer` at the end of `render()` | host step `saveprev`: four image copies and a buffer copy |
+| Previous frame's position, direction, normal, roughness and specular mask | `savePrevGBuffer` at the end of `render()` | host step `saveprev`: four image copies and a buffer copy (two since the stage4-ver5 snapshot, where ResolvePass writes the position and roughness itself) |
 | `historyValid` | false until the passes have run once after a clear | the same, from the second frame on (the baked frame keeps Falcor's value) |
 | The previous frame's camera (`prevViewProjMatNoJitter`), which ClusterReproject reprojects with and compares to tell a moving camera | Falcor's `Camera` | at the start of a frame the last frame's matrices become the `prev*` members of the scene's block, whether the camera came from the bake, a track sample or the caller |
 | "Clear History" | `clearRenderTemporalHistory` | `Runtime::clearHistory()` (the app's button) |
@@ -428,6 +429,146 @@ On the phone (Maleoon 955, MLPs on the NPU), the same day:
 
 The bright speckles on bathroom's floor in the first hundred-odd frames are in Falcor's own captures of
 those frames as well.
+
+#### Since the stage4-ver5 snapshot and the ray budget change: windows, the depth bank, the deferred training step
+
+The desktop synced the snapshot of 2026-11-29 (`daf0200c`) and changed the ray budget on 2026-11-30
+(`da508d63`: 8 training cone rays per sample, Mirror Albedo at half resolution); `CLAUDE.md` lists
+both. The runtime follows since 2026-12-02. A bake made with that code has 16 passes (the new one is
+`MirrorAlbedoHalf`), and the recorded frame has another shape:
+
+```
+RandomSmooth, SampleRHS, CompactBatch (rhs)
+FirstSmoothPass, prefix sums (render)            <- the render's start, recorded inside the training part
+infer rhs, ResolveBatch, CompactBatch (lhs), ConeTrace, SpecPrimary, ResolveRHS
+CompactPass (first window), readcounts render
+ClusterReproject, clearstats, ConeTraceScreen, MirrorAlbedoHalf
+windows <capacity>
+    ClusterSpatialReuse, train lhs, infer render 0 115200 0 0, ResolvePass              first window
+    CompactPass, ClusterSpatialReuse, infer render 115200 15212 0 92775, ResolvePass    second window
+endwindows
+PostFilterPass, PostFXAAPass, saveprev
+```
+
+| What | In Falcor | In the runtime |
+|---|---|---|
+| The render batch goes through the networks in windows (two by default with the Rolling modes: half the pixels each) | `render()` loops CompactPass, ClusterSpatialReuse, inference and ResolvePass over `RenderIOWindow`s computed from the frame's counts | the bake marks the loop (`host windows <capacity>` ... `endwindows`, hooks in `render()`); the runtime runs its own loop for each frame's counts (`runWindows`) with the recorded calls as templates and sets their rows (`specBegin`, `specSize`, `diffBegin`, `diffSize`, `diffOffset`, `diffColorOffset`, `firstWindow`). The baked frame may have had one window and a later frame two: CompactPass's first call serves every window |
+| One input and one output buffer for the render batch's rows and the RHS batch's | `RayBatchBuffer::IOLayout` (`RenderWindow`, `DiffuseRHS`), `shareWorkspaceWithRHS` | `Batch::ioLayout` / `ioChunks` from the bake's values; a window's diffuse rows start behind its padded specular rows (`diffInputOffset`, `diffOutputOffset`), the RHS rows at 0 |
+| The online training step | on the Vulkan backend (the one that bakes) deferred into the render's first network sync: `train lhs` is recorded inside the first window, FirstSmoothPass and the render prefix sums before the RHS inference | the same order. Which part of the frame a step belongs to (for the Render and Train modes of the panel) no longer follows from its position: a step that works on the lhs or rhs batch is training, the rest is rendering (`isTrainStep`) |
+| The fixed-direction depth bank of the Rolling modes, 48 bytes per pixel | `mpClusterMotionDepths`, kept across frames, updated in place, not cleared with the history | `cluster.motionDepths`: starts empty, never cleared. ClusterRolling's second bank is `cluster.previousFixedDepths` |
+| Which buffers trade places every frame | Reuse modes: history, lock state, recovery countdown; ClusterRolling: the two depth banks and the lock state; nothing without reprojection | the same, from the bake's values `cluster.standalone` and `cluster.reprojection` (`Bake::load`) |
+| The frame in which the camera stops | `mViewJustStopped` in `execute()`, given to ClusterReproject as `startFixedOnStop` when the mode's switches allow the takeover | `ClusterClock::viewJustStopped`; the bake records the switches' verdict (`cluster.startFixedOnStop`) and whether the camera moved in its frame |
+| Mirror Albedo at half resolution | the pass `MirrorAlbedoHalf` after the cluster passes, only with Mirror Albedo on | its recorded call, skipped when the panel's *Mirror Albedo* is off |
+| The previous frame's position and roughness | written by ResolvePass into one texture (`prevPosRoughness`) | nothing to do: `saveprev` copies direction, normal and mask only |
+
+A bake made before 2026-12-02 still runs (no window marker: the frame is replayed as recorded), and
+all fifteen bakes were made again anyway.
+
+Checked on the PC (the GPU Falcor ran on, MLPs on the CPU), bathroom at 640x360, online training from a
+fresh model, `randomTrainDir` off, the default mode `ClusterReuse+Rolling`, 2026-12-02; each replay run
+twice (`ohos/_build/s5`):
+
+| | Static, 31 frames against Falcor's frame 30 | Animated on the camera path, 61 frames against frame 60 | Animated, the clock stopped at frame 20 (camera and objects stop: `--set-at 20 animate=0`; Falcor: `NCR_SMOKE_FREEZE_AT=20`), 41 frames against frame 40 |
+|---|---|---|---|
+| Training schedule and the clock | equal | equal (60, 0, 5, 1) | equal (40, 180, 0, 0) |
+| Weight updates against Falcor's (cosine) | 0.9997-1.0000 | 0.996-0.9999 | 0.999-0.9999 |
+| Final image against Falcor's | 47.4 dB | 49.1 dB | 54.7 dB |
+| History entries differing from Falcor / between the two replays | 15-24% / 12-19% | 18.1% / 19.4% | the current buffer: none / none (the other one, the display fit's scratch: 13.9% / 13.7%) |
+| Lock state, the same | 0.9-1.4% / 0.6-0.9% | 0.02% / 0.03% | none / none |
+| Depth bank and fill counters, the same | 14.8% / 11.6% | none / none | none / none |
+
+Frame 0 alone: G-buffer, masks, counts and the network inputs of the last window equal to Falcor's,
+image 60.0 dB, 0.9% of the history's bytes differ. (In the shared input buffer Falcor's CUDA side
+writes the grid encodings into the rows' encoding slots, which the runtime leaves as they were;
+`replay_compare.py` compares the last window's rows without those slots.) Once the camera has stopped
+and the fixed-direction takeover has run, the state is reproducible again: every pixel draws one ray
+of a fixed direction per frame, so the ray budget's order no longer matters.
+
+The two other modes (`'clusterMode': 'ClusterReuse'` / `'ClusterRolling'` in the bake's properties),
+static, 31 frames: schedule and clock equal; ClusterReuse 46.0 dB, history 26.9% from Falcor and
+26.5% between two replays; ClusterRolling 59.0 dB, both depth banks, both lock states and the history
+identical to the byte to Falcor's. The panel's modes on the new frame (Render only, Train only, Idle;
+Mirror Albedo off) run on the PC.
+
+On the phone (Maleoon 955, MLPs on the NPU), the same day:
+
+| | |
+|---|---|
+| Pipelines | all 16 passes created (7.7 s the first time) |
+| Static, 31 frames against Falcor's frame 30 | schedule and clock equal; weight updates 0.998-0.9997; image 45.1 dB (42.4 dB with the code before) |
+| History entries differing from Falcor / between two runs on the phone | 31-46% / 2.2-3.7%; lock state 1.2-2.0% / 0.1-0.2%; depth bank 23.8% / 2.2% |
+| Frame, bathroom static, desktop sample counts | 265 ms in the replayer over 31 frames (297-320 ms before: the training cone trace has 8 rays instead of 32); in the app 260-280 ms |
+| Render mode with a 600-step checkpoint (no training) | 77 ms a frame |
+| The app (new HAP, the fifteen bakes made again and pushed, 2,212 MB), bathroom static, frame 60, against `ncr_replay --networks npu --frames 60` on the phone | `schedule.txt` identical; weights alike (cosine 1.0000); `display.bin` 69.9 dB |
+
+#### D3D12, Vulkan and the phone compared (2026-12-02)
+
+The question was whether the three give the same picture with the current code. Two kinds of test,
+all at 640x360 (`ohos/tools/image_matrix.py` on the 8-bit pictures; scripts and results in
+`ohos/_build/s5`: `falcor_cmp.sh`, `phone_cmp.sh`, `cmp_table.py`).
+
+**Frozen weights** (bathroom static, a 600-step checkpoint, Render mode, the picture after 31 frames,
+so the cluster state is built by each side itself):
+
+| | D3D12 | Vulkan | PC runtime |
+|---|---|---|---|
+| Vulkan | 51.9 dB | | |
+| PC runtime (the baked Vulkan shaders, MLPs on the CPU) | 51.5 dB | 51.6 dB | |
+| Phone (MLPs on the NPU) | 48.8 dB | 49.4 dB | 49.2 dB |
+
+Mean brightness within 0.03% in every pair. Two runs of one backend are no closer than about 52-54 dB
+(the ray budget). So with the same weights the three show the same picture.
+
+**Online training with the project's defaults**, every scene from a fresh model, the picture after 300
+frames (the phone: the app with its bake; animated scenes stepped 1/30 s per frame on all sides):
+
+| Scene | Vulkan, two runs | D3D12, two runs | D3D12 against Vulkan | Phone against Vulkan | Phone against D3D12 | Brightness, phone / Vulkan | Phone, ms per frame |
+|---|---|---|---|---|---|---|---|
+| bathroom | 47.0 | 46.9 | 41.7 | 34.4 | 34.2 | 0.989 | 251 |
+| bathroom2 (anim) | 48.9 | 47.9 | 41.4 | 40.7 | 40.7 | 1.000 | 252 |
+| cornell-box | 48.2 | 47.2 | 44.8 | 41.9 | 42.3 | 0.999 | 216 |
+| dining-room (anim) | 41.8 | 45.6 | 39.4 | 29.3 | 30.1 | 1.055 | 227 |
+| kitchen | 45.2 | 45.1 | 41.2 | 31.1 | 31.2 | 0.985 | 228 |
+| living-room | 46.2 | 45.8 | 43.2 | 43.1 | 42.5 | 1.002 | 251 |
+| living-room-2 (anim) | 44.6 | 41.0 | 39.1 | 31.2 | 31.2 | 0.990 | 271 |
+| sibenik (anim) | 45.2 | 43.9 | 42.2 | 38.1 | 38.1 | 0.995 | 241 |
+| sponza (anim) | 41.4 | 42.1 | 34.0 | 33.9 | 35.7 | 0.997 | 249 |
+| veach-ajar | 41.9 | 41.5 | 40.0 | 34.0 | 34.2 | 0.990 | 226 |
+
+For scale: Vulkan against Vulkan with another `initSeed` is 30-33 dB (sponza 30.3, bathroom 32.5,
+bathroom2 33.3, kitchen 32.9), with the brightness within 1%.
+
+What the numbers mean:
+
+- **Two runs of one backend** differ by chaos only: they draw the same training samples, and the
+  ray budget's atomic counters and CUDA's atomic gradient sums change the rest.
+- **D3D12 against Vulkan** is 2-8 dB below that, and well above two seeds. The reason is not the
+  Vulkan-only deferred training step (Vulkan with `'mergeTrainRenderSync': False` equals Vulkan and
+  differs from D3D12 as before) and not `randomTrainDir` (off on both: sponza 37.8 dB between the
+  backends against 46 within one). The two backends draw **different training samples from the first
+  step on**: a dump of step 1 (`NCR_DUMP_DIR`, same weights, same seeds) has 95% of the diffuse rows
+  at other positions, with the same mean target (0.0901 against 0.0900). Why the samples differ
+  was not traced: the same Slang source is compiled to DXIL for one backend and to SPIR-V for the
+  other, and another order of the sampler's draws, or a rounding that flips one branch of
+  RandomSmooth's walk, would do it. Checkpoints trained 300 steps on each backend and rendered on
+  one show the same: 36 dB across the backends, 42-43 dB within one. It is another realisation of
+  the same training, not a difference of brightness or of the picture's structure.
+- **The phone** runs Vulkan's SPIR-V, so it starts from the same samples; what separates it is the
+  GPU. Three scenes agree with Falcor about as D3D12 does (living-room, cornell-box, bathroom2:
+  41-43 dB). The others are at the level of another seed. The cause that was tested: `randomTrainDir`
+  (the default: a training sample gets a random direction, which is behind its surface for about 29%
+  of the samples, and there the direct light depends on how a GPU treats an intersection 1e-4 from
+  the ray's origin; "What the comparison showed about the desktop pipeline" above). dining-room, whose
+  blinds throw their shadows on the table, shows it most: 61 animated frames from the same bake give
+  the PC runtime 47.4 dB against Falcor and the phone 37.6 dB with diffuse weight updates at a cosine
+  of 0.62-0.77; with `randomTrainDir` off the phone has 43.0 dB and 0.975-0.992. On the phone's
+  picture the table is brighter and the stripes fainter. That setting is the desktop's and was left
+  as it is on 2026-11-13.
+- Before the ResolvePass change below (driver behaviour 4) cornell-box was at 32.2 dB and kitchen at
+  24.4 dB on the phone: emitters next to diffuse surfaces came out black.
+
+One bake of that day crashed Falcor in its first frame (veach-ajar static, exit 0xC0000005) while
+four other Mogwai processes were using the GPU; alone it baked at once.
 
 ### After a change of `NCRConfig.h`
 
@@ -731,6 +872,20 @@ reproduced by `ohos/probes/gpu`.
    run by `bake_pack.py`, adds the decoration to every access into an array of images or samplers with a
    non-constant index, and declares the capabilities.
 
+4. **A pass that leaves through a `return` inside its branches can lose a local of the invocations that
+   stay** (2026-12-02; seen in ResolvePass as the stage4-ver5 snapshot wrote it for the render windows,
+   not reduced to a probe). The pass loads the pixel's colour, multiplies it by the network's output
+   and stores it in one of two branches, each of which first returns when the pixel is not in the
+   current window; a pixel without a network row (an emitter, the sky) skips both and writes the
+   colour it loaded to a second image. On the Maleoon that colour came out as zero whenever the
+   pixel's subgroup, 32 invocations, two rows of 16 pixels, also held a diffuse pixel of the
+   window: the ceiling light of cornell-box had a black rim on three sides, the window of kitchen a
+   band of black blocks under its blind (24 dB against Falcor after 300 frames). FirstSmoothPass had
+   written the right colour (a diagnostic bake showed the right branch, emission and throughput for
+   those pixels). ResolvePass now decides first whether the pixel is in the window, returns in one
+   place and applies the factor afterwards; the same picture on the desktop, no black pixel on the
+   phone.
+
 A 16-bit index load at a byte offset that is not a multiple of four, as Falcor does for every odd
 triangle, was suspected first and is fine (test `load16`).
 
@@ -752,4 +907,7 @@ triangle, was suspected first and is fine (test `load16`).
    render path with its state kept across frames by the runtime (above).
    The stage 4 snapshots ver2-ver4 (2026-11-26): the runtime follows the pass's new host-side state,
    loss normalisation and schedule rule; checked on the PC and on the phone against Falcor (above).
+   The stage4-ver5 snapshot and the ray budget change (2026-12-02): render windows, the shared network
+   buffers, the deferred training step, the Rolling modes' depth bank, Mirror Albedo at half
+   resolution; checked on the PC and on the phone, and D3D12, Vulkan and the phone compared (above).
    Next, when frame rate matters again: sample counts for the phone, training across frames.

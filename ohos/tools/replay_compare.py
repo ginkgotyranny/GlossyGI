@@ -61,6 +61,23 @@ def compare(reference, ours, dtype):
     return different_bytes, n, f"{different} of {a.size} values differ", different / max(a.size, 1)
 
 
+def window_inputs(bake, data):
+    """The network inputs of the render batch's last window, as bytes: since the stage4-ver5 snapshot the
+    render batch's rows share one buffer, window after window, with the RHS batch's rows before them
+    (RayBatchBuffer::IOLayout). What a comparison can use is the last window's rows without their encoding
+    slots: Falcor's CUDA side writes the grid encodings there, the runtime leaves what the slots held."""
+    windows = [e[2] for e in bake["program"] if e[0] == "host" and e[2][:2] == ["infer", "render"] and len(e[2]) == 6]
+    if not windows:
+        return data
+    spec_count, diff_count = int(windows[-1][3]), int(windows[-1][5])
+    values = data.view(np.float16)
+    spec_dim, spec_encoding, diff_dim, diff_encoding = 64, 28, 32, 12
+    spec = values[:spec_count * spec_dim].reshape(-1, spec_dim)[:, spec_encoding:]
+    diff_start = (-(-spec_count // 256) * 256) * spec_dim   # the diffuse rows follow the specular rows padded to 256
+    diff = values[diff_start:diff_start + diff_count * diff_dim].reshape(-1, diff_dim)[:, diff_encoding:]
+    return np.concatenate([spec.reshape(-1), diff.reshape(-1)]).view(np.uint8)
+
+
 def key_of(paths, roles):
     """What identifies a resource in any bake of the scene: its role, or the variables it is bound to."""
     return roles[0] if roles else ",".join(paths)
@@ -112,6 +129,9 @@ def main():
                 np.uint32 if any(p.endswith(("Active", "Index", "Src", "Counts", "counts", "VBuffer")) for p in paths) else np.float32
         if not show_all and not reference.any() and not ours.any():
             continue
+        if "render.specInput" in roles and reference_bake["values"].get("render.ioLayout") == 1:
+            reference, ours = window_inputs(reference_bake, reference), window_inputs(reference_bake, ours)
+            label = "render inputs of the last window"
         different_bytes, n, text, relative = compare(reference, ours, dtype)
         decisive = kind == "texture" and bool(DECISIVE & set(paths))
         ok = relative < 1e-3

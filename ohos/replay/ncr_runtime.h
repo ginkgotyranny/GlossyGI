@@ -19,6 +19,10 @@
 // stage 4 snapshots (ver2-ver4) the path also has what NeuralRadiosity::execute counts on the CPU
 // (ClusterClock) and three more buffers: the visibility check's recovery countdown (a third ping-pong
 // pair), the frequency check's counters and the ray budget's counters, cleared every frame.
+// Since the stage4-ver5 snapshot the render batch goes through the networks in windows (the recorded
+// frame marks the loop, the runtime runs its own for each frame's counts), the online training step is
+// recorded inside the first window, the Rolling modes keep a per-pixel depth bank, and Mirror Albedo
+// has a pass of its own at half resolution.
 //
 // Shared by the command-line replayer (ncr_replay.cpp, Windows and the phone's shell) and the
 // HarmonyOS app (ohos/app). Errors are thrown as std::runtime_error.
@@ -64,8 +68,8 @@ struct Settings
     /// Online Train does not hold), Idle does neither.
     RenderMode mode = RenderMode::OnlineTrain;
     bool useNEE = true;               // "Use NEE"
-    uint32_t rhsGlossyBounces = 2;    // "RHS Glossy Bounces"
-    bool diffTrainOnGlossy = false;   // "Diffuse Trains On Glossy"
+    uint32_t rhsGlossyBounces = 0;    // "RHS Glossy Bounces"
+    bool diffTrainOnGlossy = true;    // "Diffuse Trains On Glossy"
     bool mirrorAlbedo = true;         // "Mirror Albedo"
     uint32_t envColorEncoding = 1;    // "Env Color Encoding": 0 linear, 1 signed log, 2 log
     bool postFilter = true;           // "Post Filter"
@@ -109,6 +113,8 @@ struct ClusterClock
     uint32_t motionFarWeightFrames = 0;    // the far-weight limit at moving contours: full on a camera-motion frame, fading after
     uint32_t motionFarWeightFadeFrames = 4;
     bool checkFrequency = true, limitMotionFarWeight = true;   // the pass's switches for the two
+    bool previousViewChanged = false;      // the camera moved in the last frame
+    bool viewJustStopped = false;          // it moved in the last frame and is still in this one: the fixed-direction takeover starts
 
     /// One frame's update, before its passes (NeuralRadiosity::execute, line by line).
     void advance(bool geometryMoved, bool viewChanged, bool historyValid);
@@ -152,6 +158,9 @@ public:
     /// The render path is the cluster-reuse one: the specular cone clusters come from a per-pixel
     /// history that is carried from frame to frame.
     bool clusterReuse() const;
+    /// The specular cluster mode the bake was made in (the desktop's clusterMode): "ClusterReuse",
+    /// "ClusterReuse+Rolling" or "ClusterRolling"; "K-Means" without cluster reuse.
+    const char* clusterMode() const;
     /// The pass's "Clear History": the next frame starts the cluster history empty.
     void clearHistory();
     /// The CPU-side counters of the cluster-reuse passes, as of the last frame.

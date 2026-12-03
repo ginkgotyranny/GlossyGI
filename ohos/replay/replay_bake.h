@@ -157,12 +157,27 @@ public:
     void load()
     {
         parseIndex();
-        for (const char* pair : {"cluster.history", "cluster.lockState", "cluster.vcdRecovery"})
-        {
-            const std::string a = std::string(pair) + "0", b = std::string(pair) + "1";
-            if (named.count(a) == 0 || named.count(b) == 0) continue;
+        // The pairs that trade places every frame (NeuralRadiosity::clusterReuse). The Reuse modes swap
+        // the history, the lock state and the recovery countdown. ClusterRolling (cluster.standalone)
+        // swaps its two depth banks and the lock state while the history stays. Without reprojection
+        // nothing is swapped.
+        auto swapPair = [&](const std::string& a, const std::string& b) {
+            if (named.count(a) == 0 || named.count(b) == 0) return;
             bufferSwap[named[a]] = named[b];
             bufferSwap[named[b]] = named[a];
+        };
+        if (value("cluster.reprojection", 1) != 0)
+        {
+            swapPair("cluster.lockState0", "cluster.lockState1");
+            if (value("cluster.standalone", 0) != 0)
+            {
+                swapPair("cluster.previousFixedDepths", "cluster.motionDepths");
+            }
+            else
+            {
+                swapPair("cluster.history0", "cluster.history1");
+                swapPair("cluster.vcdRecovery0", "cluster.vcdRecovery1");
+            }
         }
         createResources();
         buildAccelerationStructures();

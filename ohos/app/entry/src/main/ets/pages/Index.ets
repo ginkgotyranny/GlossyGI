@@ -32,6 +32,7 @@ interface Caps {
   train: boolean;
   savedModel: boolean;
   clusterReuse: boolean;
+  clusterMode: string;
 }
 
 interface ScheduleState {
@@ -370,6 +371,15 @@ struct Index {
     return true;
   }
 
+  // The desktop's Specular Clusters / Mode, which is fixed by the bake.
+  clusterModeText(): string {
+    const caps: Caps | undefined = this.state.caps;
+    if (caps === undefined || caps.clusterMode === undefined) {
+      return this.cap('clusterReuse') ? 'ClusterReuse' : 'K-Means every frame';
+    }
+    return caps.clusterMode === 'K-Means' ? 'K-Means every frame' : caps.clusterMode;
+  }
+
   variantsOf(scene: string): string[] {
     const scenes: SceneInfo[] = this.state.scenes ?? [];
     for (let i = 0; i < scenes.length; i++) {
@@ -682,7 +692,7 @@ struct Index {
       this.Choice('Env Color Encoding', 'envColorEncoding', ENV_ENCODINGS)
       this.Check('Post Filter', 'postFilter', 'postFilter')
       this.Check('FXAA', 'fxaa', 'fxaa')
-      this.Line({ text: 'Cluster reuse: ' + (this.cap('clusterReuse') ? 'on (spatiotemporal, as baked)' : 'off (K-Means every frame, as baked)') })
+      this.Line({ text: 'Specular clusters: ' + this.clusterModeText() + ' (as baked)' })
       Flex({ wrap: FlexWrap.Wrap }) {
         this.Action('Clear History', 'clearHistory', 'clusterReuse')
       }

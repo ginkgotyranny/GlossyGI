@@ -24,7 +24,10 @@ import os
 
 import numpy as np
 
-ROLES = ["cluster.history", "cluster.lockState", "cluster.vcdRecovery"]
+# Pairs that may trade places from frame to frame (which is which after N frames depends on the mode), and
+# single buffers. A mode that keeps only one buffer of a pair has it compared as a single one.
+PAIRS = [("cluster.history0", "cluster.history1"), ("cluster.lockState0", "cluster.lockState1"),
+         ("cluster.vcdRecovery0", "cluster.vcdRecovery1"), ("cluster.previousFixedDepths", "cluster.motionDepths")]
 SINGLE = ["cluster.frequencyCounts", "cluster.prevSpecActive"]
 
 
@@ -68,18 +71,20 @@ def main():
             text += f"   between two replays {100 * pixels_differing(ours, again, pixels):7.3f}%"
         print(text)
 
-    for role in ROLES:
-        if role + "0" not in ids or role + "0" not in ref_ids:
+    singles = list(SINGLE)
+    for pair in PAIRS:
+        if not all(role in ids and role in ref_ids for role in pair):
+            singles += pair
             continue
-        ours = [load(args.out, ids, role + str(i), False) for i in (0, 1)]
-        theirs = [load(ref_dir, ref_ids, role + str(i), True) for i in (0, 1)]
+        ours = [load(args.out, ids, role, False) for role in pair]
+        theirs = [load(ref_dir, ref_ids, role, True) for role in pair]
         straight = sum(pixels_differing(ours[i], theirs[i], pixels) for i in (0, 1))
         crossed = sum(pixels_differing(ours[i], theirs[1 - i], pixels) for i in (0, 1))
         swap = crossed < straight
         for i in (0, 1):
-            again = load(args.again, ids, role + str(i), False) if args.again else None
-            report(f"{role}{i}" + (" (swapped)" if swap else ""), ours[i], theirs[1 - i if swap else i], again)
-    for role in SINGLE:
+            again = load(args.again, ids, pair[i], False) if args.again else None
+            report(pair[i] + (" (swapped)" if swap else ""), ours[i], theirs[1 - i if swap else i], again)
+    for role in singles:
         if role not in ids or role not in ref_ids:
             continue
         again = load(args.again, ids, role, False) if args.again else None

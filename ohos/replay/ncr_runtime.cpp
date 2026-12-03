@@ -17,6 +17,16 @@
 //   clearstats  the ray budget's counters are cleared before ConeTraceScreen
 // and the calls of its three passes alternate between the two history buffers from frame to frame.
 // What the pass counts on the CPU for them (ClusterClock) is counted here and set in their uniforms.
+//
+// Since the stage4-ver5 snapshot the render batch passes the networks in windows (NeuralRadiosity::
+// render): the recorded frame marks the loop with the host steps "windows <capacity>" and "endwindows",
+// and the runtime runs the loop itself for each frame's counts with the calls recorded in between as
+// templates (CompactPass from the second window on, ClusterSpatialReuse, inference, ResolvePass). On
+// the Vulkan backend, which bakes, the online training step is recorded inside the first window
+// ("train lhs" before the first render inference), and FirstSmoothPass with the render prefix sums in
+// the middle of the training part; so a step belongs to the training part when it works on the lhs or
+// rhs batch, and to the render part otherwise. The render batch's rows and the RHS batch's share one
+// input and one output buffer (RayBatchBuffer::IOLayout).
 #include "ncr_runtime.h"
 
 #include "replay_bake.h"
@@ -91,6 +101,9 @@ void ClusterClock::advance(bool geometryMoved, bool viewChanged, bool historyVal
     // continuous motion still advances the windows.
     visibilityFrameAdvanced = !geometryMoved || geometryMovedPrevious;
     if (visibilityFrameAdvanced) ++visibilityFrame;
+    // A short history can still carry the same isolated hit on the first still frame.
+    viewJustStopped = !viewChanged && previousViewChanged && historyValid;
+    previousViewChanged = viewChanged;
     if (viewChanged) motionFarWeightFrames = motionFarWeightFadeFrames + 1;
     else if (motionFarWeightFrames) --motionFarWeightFrames;
     if (!historyValid || viewChanged) frequencyFrames = 0;
@@ -176,21 +189,35 @@ struct Batch
 {
     std::string role;
     uint32_t size = 0;
-    bool needDiff = false, needSpec = false, sharedIO = false;
+    bool needDiff = false, needSpec = false;
+    /// RayBatchBuffer::IOLayout. 0: own buffers for the diffuse and the specular rows. 1 (the render
+    /// batch): one input and one output buffer, the specular rows of a window first, its diffuse rows
+    /// after the padded specular rows. 2 (the RHS batch, diffuse only): its rows at the start of the
+    /// render batch's buffers, which are free while the RHS is inferred and resolved.
+    uint32_t ioLayout = 0;
+    uint32_t ioChunks = 1;   // the render batch is processed in windows of size / ioChunks rows
     // The compacted counts as the host last read them (Falcor: at its sync with CUDA before an
     // inference or a training step). Until then they are the previous frame's.
     uint32_t diffSize = 0, specSize = 0;
 
-    /// With shared I/O the specular rows come first and the diffuse rows follow the padded specular
-    /// rows (RayBatchBuffer::diffOutputOffset / diffInputOffset), both in rows of their own kind.
-    uint32_t diffOutputOffset() const { return sharedIO ? padUp(specSize, cfg::kBatchAlign) : 0; }
-    uint32_t diffInputOffset() const
+    uint32_t ioCapacity() const { return size == 0 ? 0 : 1 + (size - 1) / std::max(ioChunks, 1u); }
+    /// Where the diffuse rows start behind `specRows` specular rows (RayBatchBuffer::diffOutputOffset /
+    /// diffInputOffset), each in rows of its own kind.
+    uint32_t diffOutputOffset(uint32_t specRows) const { return ioLayout == 1 ? padUp(specRows, cfg::kBatchAlign) : 0; }
+    uint32_t diffInputOffset(uint32_t specRows) const
     {
-        if (!sharedIO) return 0;
-        const uint64_t specBytes = (uint64_t)diffOutputOffset() * cfg::kSpecInputDim * 2;
+        if (ioLayout != 1) return 0;
+        const uint64_t specBytes = (uint64_t)diffOutputOffset(specRows) * cfg::kSpecInputDim * 2;
         const uint32_t diffRowBytes = cfg::kDiffInputDim * 2;
         return (uint32_t)((specBytes + diffRowBytes - 1) / diffRowBytes);
     }
+};
+
+/// A window of the render batch (NeuralRadiosity::RenderIOWindow): rows of the compacted specular and
+/// diffuse lists.
+struct Window
+{
+    uint32_t specBegin = 0, specCount = 0, diffBegin = 0, diffCount = 0;
 };
 
 /// What one batch needs to send its samples through the networks as tiles.
@@ -251,7 +278,13 @@ struct Runtime::State
     // What can change between frames (ncr_runtime.h).
     Settings settings;
     bool hasPostFilter = false, hasLights = false, hasRenderPath = false;
-    size_t trainSectionEnd = 0;       // the program's steps before this index are the training part of the frame
+    bool hasTrainPart = false;        // the recorded frame has steps of the training part (isTrainStep)
+    // The render batch in windows (the recorded frame has the host step "windows"): the calls its loop is run with.
+    bool windowed = false;
+    Call* windowCompact = nullptr;    // CompactPass: the recorded first call, used for every window
+    Call* windowSpatial = nullptr;    // ClusterSpatialReuse
+    Call* windowResolve = nullptr;    // ResolvePass
+    bool startFixedOnStop = false;    // ClusterReproject::startFixedOnStop may be raised (the pass's switches allow it)
     double animationTime = 0.0;       // within one loop of the track
     uint32_t sample = 0;              // the track sample the scene is at
     bool reapplySample = false;       // the track must write the scene again (the camera returns to its path)
@@ -336,7 +369,9 @@ struct Runtime::State
             b.size = (uint32_t)bake.value(prefix + "size");
             b.needDiff = bake.value(prefix + "needDiff") != 0;
             b.needSpec = bake.value(prefix + "needSpec") != 0;
-            b.sharedIO = bake.value(prefix + "sharedIO") != 0;
+            // Bakes before the stage4-ver5 snapshot only say whether the render batch shares its buffers.
+            b.ioLayout = (uint32_t)bake.value(prefix + "ioLayout", bake.value(prefix + "sharedIO") != 0 ? 1 : 0);
+            b.ioChunks = std::max(1u, (uint32_t)bake.value(prefix + "ioChunks", 1));
             batches[role] = b;
         }
 
@@ -365,7 +400,12 @@ struct Runtime::State
             k.motionFarWeightFrames = (uint32_t)bake.value("cluster.motionFarWeightFrames", 0);
             k.motionFarWeightFadeFrames = std::max(1u, (uint32_t)bake.value("cluster.motionFarWeightFadeFrames", 4));
             k.limitMotionFarWeight = bake.value("cluster.limitMotionFarWeight", 1) != 0;
+            k.previousViewChanged = bake.value("cluster.previousViewChanged", 0) != 0;
+            startFixedOnStop = bake.value("cluster.startFixedOnStop", 0) != 0;
             objectsMovedPrevious = k.geometryMovedPrevious;
+            if (bake.hasBuffer("cluster.motionDepths"))
+                std::printf("render path: a fixed-direction depth bank of %.1f MB, kept across frames (the Rolling modes)\n",
+                            (double)bake.buffer("cluster.motionDepths").size / 1e6);
         }
 
         ownPool = makeOwnPool(dev, 64, 320);
@@ -453,18 +493,38 @@ struct Runtime::State
         return fallback;
     }
 
+    /// A step of the frame's training part: it works on the training batches. The rest is the render
+    /// part. (On the Vulkan backend the two interleave: FirstSmoothPass and the render prefix sums are
+    /// recorded before the RHS inference, the training step inside the render's first window.)
+    bool isTrainStep(const Step& step) const
+    {
+        if (step.isCall)
+        {
+            const std::string& batch = bake.calls.at(step.step).batch;
+            return batch == "lhs" || batch == "rhs";
+        }
+        return step.host.size() > 1 && (step.host[1] == "lhs" || step.host[1] == "rhs");
+    }
+
     /// The settings as they were in the baked frame, read from what Falcor set there.
     void setUpSettings()
     {
+        bool inWindows = false;
         for (size_t i = 0; i < bake.program.size(); i++)
         {
             const Step& step = bake.program[i];
+            if (isTrainStep(step)) hasTrainPart = true;
+            else hasRenderPath = true;
             if (!step.isCall)
             {
-                if (step.host[0] == "train") trainSectionEnd = i + 1;
+                if (step.host[0] == "windows") windowed = inWindows = true;
+                else if (step.host[0] == "endwindows") inWindows = false;
                 continue;
             }
             Call& call = bake.calls.at(step.step);
+            if (call.pass == "CompactPass" && !windowCompact) windowCompact = &call;
+            if (inWindows && call.pass == "ClusterSpatialReuse") windowSpatial = &call;
+            if (inWindows && call.pass == "ResolvePass") windowResolve = &call;
             if (call.pass == "SampleRHS")
             {
                 settings.useNEE = memberOr(call, "useNEE", 1) != 0;
@@ -486,9 +546,9 @@ struct Runtime::State
                 settings.fxaa = memberOr(call, "enableFXAA", 1) != 0;
             }
         }
-        hasRenderPath = trainSectionEnd < bake.program.size();
+        if (windowed && (!windowCompact || !windowResolve)) fail("the bake's render windows lack a CompactPass or ResolvePass call");
         settings.postFilter = hasPostFilter;
-        settings.mode = !hasRenderPath ? RenderMode::Train : trainSectionEnd > 0 ? RenderMode::OnlineTrain : RenderMode::Render;
+        settings.mode = !hasRenderPath ? RenderMode::Train : hasTrainPart ? RenderMode::OnlineTrain : RenderMode::Render;
         settings.animate = settings.cameraAnimated = bake.track.samples > 0;
         if (bake.track.samples > 0) bake.track.bounds(0, bounds);
     }
@@ -738,9 +798,13 @@ struct Runtime::State
     {
         VkCommandBuffer c = record("previous-frame copies");
         static const char* const pairs[4][2] = {
-            {"gPos", "cluster.prevPos"}, {"gDir", "cluster.prevDir"}, {"gNormal", "cluster.prevNormal"}, {"gRoughness", "cluster.prevRoughness"}};
-        for (const auto& pair : pairs)
+            {"gDir", "cluster.prevDir"}, {"gNormal", "cluster.prevNormal"}, {"gPos", "cluster.prevPos"}, {"gRoughness", "cluster.prevRoughness"}};
+        // Since the stage4-ver5 snapshot ResolvePass writes the previous position, with the roughness in
+        // its fourth channel; a bake from before has the roughness as a texture of its own and copies both.
+        const size_t copies = bake.namedTextures.count("cluster.prevRoughness") != 0 ? 4 : 2;
+        for (size_t i = 0; i < copies; i++)
         {
+            const auto& pair = pairs[i];
             const Texture& from = bake.textures.at(bake.textureBoundAs(pair[0]));
             const Texture& to = bake.texture(pair[1]);
             VkImageCopy region = {};
@@ -762,12 +826,13 @@ struct Runtime::State
     void clearHistoryNow()
     {
         VkCommandBuffer c = record("clear cluster history");
-        for (const char* role : {"cluster.history0", "cluster.history1", "cluster.lockState0", "cluster.lockState1", "cluster.prevSpecActive"})
-            vkCmdFillBuffer(c, bake.buffer(role).buffer, 0, VK_WHOLE_SIZE, 0);
-        // The recovery countdown goes with the history; the frequency counters stay, as in Falcor.
-        if (hasRecovery)
-            for (const char* role : {"cluster.vcdRecovery0", "cluster.vcdRecovery1"}) vkCmdFillBuffer(c, bake.buffer(role).buffer, 0, VK_WHOLE_SIZE, 0);
+        // The recovery countdown goes with the history; the frequency counters and the depth banks stay,
+        // as in Falcor (a cleared lock state makes a pixel prime its bank again).
+        for (const char* role : {"cluster.history0", "cluster.history1", "cluster.lockState0", "cluster.lockState1", "cluster.prevSpecActive",
+                                 "cluster.vcdRecovery0", "cluster.vcdRecovery1"})
+            if (bake.hasBuffer(role)) vkCmdFillBuffer(c, bake.buffer(role).buffer, 0, VK_WHOLE_SIZE, 0);
         clusterClock.motionFarWeightFrames = 0;
+        clusterClock.previousViewChanged = clusterClock.viewJustStopped = false;
         VkMemoryBarrier barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
@@ -788,30 +853,40 @@ struct Runtime::State
     void infer(Batch& b)
     {
         readCounts(b);
+        inferRows(b, b.specSize, b.diffSize);
+    }
+
+    // The same for the rows that are in the batch's network buffers now: the whole batch, or one window
+    // of the render batch (`specCount` specular rows from row 0, `diffCount` diffuse rows behind them).
+    void inferRows(const Batch& b, uint32_t specCount, uint32_t diffCount)
+    {
+        if (!b.needSpec) specCount = 0;
+        if (!b.needDiff) diffCount = 0;
+        const uint32_t diffInputBase = b.diffInputOffset(specCount) * cfg::kDiffInputDim, diffOutputBase = b.diffOutputOffset(specCount);
         if (useTiles)
         {
             TilePath& t = tilePath(b);
             VkCommandBuffer c = record("grid lookups to tiles (" + b.role + ")");
-            if (b.needSpec) t.encodeSpec.dispatch(c, EncodePush{b.specSize, 0, inferShift}, b.specSize);
-            if (b.needDiff) t.encodeDiff.dispatch(c, EncodePush{b.diffSize, b.diffInputOffset() * cfg::kDiffInputDim, inferShift}, b.diffSize);
+            if (specCount) t.encodeSpec.dispatch(c, EncodePush{specCount, 0, inferShift}, specCount);
+            if (diffCount) t.encodeDiff.dispatch(c, EncodePush{diffCount, diffInputBase, inferShift}, diffCount);
             flush();
             const auto t0 = std::chrono::steady_clock::now();
-            const uint32_t specTiles = (b.specSize + cfg::kTile - 1) / cfg::kTile, diffTiles = (b.diffSize + cfg::kTile - 1) / cfg::kTile;
-            if (b.needSpec) backend->infer(true, tiles(t.specX), tiles(t.specY), specTiles);
-            if (b.needDiff) backend->infer(false, tiles(t.diffX), tiles(t.diffY), diffTiles);
+            const uint32_t specTiles = (specCount + cfg::kTile - 1) / cfg::kTile, diffTiles = (diffCount + cfg::kTile - 1) / cfg::kTile;
+            if (specCount) backend->infer(true, tiles(t.specX), tiles(t.specY), specTiles);
+            if (diffCount) backend->infer(false, tiles(t.diffX), tiles(t.diffY), diffTiles);
             timings.push_back({"MLPs (" + b.role + "), " + std::to_string(specTiles) + " + " + std::to_string(diffTiles) + " tiles", msSince(t0)});
             c = record("outputs to rows (" + b.role + ")");
-            if (b.needSpec) t.decodeSpec.dispatch(c, DecodePush{b.specSize, 0}, b.specSize);
-            if (b.needDiff) t.decodeDiff.dispatch(c, DecodePush{b.diffSize, b.diffOutputOffset()}, b.diffSize);
+            if (specCount) t.decodeSpec.dispatch(c, DecodePush{specCount, 0}, specCount);
+            if (diffCount) t.decodeDiff.dispatch(c, DecodePush{diffCount, diffOutputBase}, diffCount);
         }
         else
         {
             const auto t0 = std::chrono::steady_clock::now();
-            if (b.needSpec)
-                cpuNetworks.inferSpec(bake.buffer(b.role + ".specInput").as<uint16_t>(), b.specSize, bake.buffer(b.role + ".specColor").as<float>());
-            if (b.needDiff)
-                cpuNetworks.inferDiff(bake.buffer(b.role + ".diffInput").as<uint16_t>() + (size_t)b.diffInputOffset() * cfg::kDiffInputDim, b.diffSize,
-                                      bake.buffer(b.role + ".diffColor").as<float>() + (size_t)b.diffOutputOffset() * cfg::kOutputDim);
+            if (specCount)
+                cpuNetworks.inferSpec(bake.buffer(b.role + ".specInput").as<uint16_t>(), specCount, bake.buffer(b.role + ".specColor").as<float>());
+            if (diffCount)
+                cpuNetworks.inferDiff(bake.buffer(b.role + ".diffInput").as<uint16_t>() + (size_t)diffInputBase, diffCount,
+                                      bake.buffer(b.role + ".diffColor").as<float>() + (size_t)diffOutputBase * cfg::kOutputDim);
             timings.push_back({"networks on the CPU (" + b.role + ")", msSince(t0)});
         }
     }
@@ -841,7 +916,7 @@ struct Runtime::State
                             &specNet, 0, 0});
         if (b.needDiff && b.diffSize > 0)
             jobs.push_back({false, b.diffSize, (b.diffSize + trainTile - 1) / trainTile, b.diffSize, sampleWeight(b.diffSize, trainTile), &t.diff,
-                            &diffNet, b.diffInputOffset() * cfg::kDiffInputDim, b.diffOutputOffset()});
+                            &diffNet, b.diffInputOffset(b.specSize) * cfg::kDiffInputDim, b.diffOutputOffset(b.specSize)});
         if (jobs.empty()) return;
         const bool dump = !options.dumpTrainDir.empty() && trainSteps == 0;
 
@@ -950,7 +1025,7 @@ struct Runtime::State
         {
             setMember(call, "diffTrainOnGlossy", (uint32_t)(settings.diffTrainOnGlossy ? 1 : 0));
         }
-        else if (call.pass == "SpecPrimary" || call.pass == "ClusterSpatialReuse")
+        else if (call.pass == "SpecPrimary" || call.pass == "ClusterSpatialReuse" || call.pass == "MirrorAlbedoHalf")
         {
             setMember(call, "enableMirrorAlbedo", (uint32_t)(settings.mirrorAlbedo ? 1 : 0));
             setMember(call, "envColorEncoding", settings.envColorEncoding);
@@ -977,8 +1052,13 @@ struct Runtime::State
             set("batchCount", firstCount + frame);
             set("frameCount", firstCount + frame);
         }
-        // Whether there is a history to reproject from (the baked frame keeps what Falcor had).
-        if (call.pass == "ClusterReproject" && frame > 0) set("historyValid", clusterHistoryValid ? 1u : 0u);
+        // Whether there is a history to reproject from (the baked frame keeps what Falcor had), and the
+        // frame the camera stops in (NeuralRadiosity::clusterReprojectPass).
+        if (call.pass == "ClusterReproject" && frame > 0)
+        {
+            set("historyValid", clusterHistoryValid ? 1u : 0u);
+            set("startFixedOnStop", clusterClock.viewJustStopped && startFixedOnStop ? 1u : 0u);
+        }
         // What the pass counts on the CPU (NeuralRadiosity::coneTraceScreenPass, clusterSpatialReusePass).
         if (call.pass == "ConeTraceScreen" && frame > 0)
         {
@@ -989,13 +1069,22 @@ struct Runtime::State
             set("frequencySurveyFrame", k.frequencySurveyFrame());
         }
         if (call.pass == "ClusterSpatialReuse" && frame > 0) setMember(call, "motionFarWeightStrength", clusterClock.motionFarWeightStrength());
-        if (frame == 0) return;
         auto it = batches.find(call.batch);
         if (it == batches.end()) return;
         const Batch& b = it->second;
+        // The passes of the window loop get their rows from the loop. Where CompactPass was recorded it
+        // is the first window's, dispatched before the host knows the counts: both sizes are the
+        // window's capacity and the shader takes the specular count from the GPU's counter.
+        if (call.pass == "CompactPass" && bake.hasUniform(call, block, "firstWindow"))
+        {
+            setWindow(call, b, Window{0, b.ioCapacity(), 0, b.ioCapacity()}, true);
+            return;
+        }
+        if (windowed && (call.pass == "ResolvePass" || call.pass == "ClusterSpatialReuse")) return;
+        if (frame == 0) return;
         set("diffSize", b.diffSize);
         set("specSize", b.specSize);
-        set("diffColorOffset", b.diffOutputOffset());
+        set("diffColorOffset", b.diffOutputOffset(b.specSize));
         if (call.pass == "ConeTrace")
         {
             const uint32_t groups = specDispatchItems(b.specSize, b.size);
@@ -1013,6 +1102,88 @@ struct Runtime::State
         }
     }
 
+    /// The rows of a window in the uniforms of one of the loop's passes (NeuralRadiosity::compactPass,
+    /// clusterSpatialReusePass, resolvePass).
+    void setWindow(Call& call, const Batch& b, const Window& w, bool first)
+    {
+        const std::string block = "g" + call.pass;
+        auto set = [&](const char* member, uint32_t value) {
+            if (bake.hasUniform(call, block, member)) bake.setUniform(call, block, member, value);
+        };
+        set("specBegin", w.specBegin);
+        set("specSize", w.specCount);
+        set("diffBegin", w.diffBegin);
+        set("diffSize", w.diffCount);
+        set("diffOffset", b.diffInputOffset(w.specCount));        // CompactPass: the first diffuse row of the input
+        set("diffColorOffset", b.diffOutputOffset(w.specCount));  // ResolvePass: of the output
+        set("firstWindow", first ? 1u : 0u);
+    }
+
+    void dispatchWindowCall(Call& call, const Batch& b, const Window& w, uint32_t items)
+    {
+        uint32_t dims[3] = {call.dims[0], call.dims[1], call.dims[2]};
+        prepare(call, dims);
+        setWindow(call, b, w, false);
+        if (items != UINT32_MAX) dims[0] = items;
+        if (dims[0] == 0) return;
+        bake.dispatch(record(call.pass), call, dims[0], dims[1], dims[2], call.pass == "ClusterSpatialReuse" && clusterAlternate);
+        if (options.perPass) flush();
+    }
+
+    /// NeuralRadiosity::render's loop over the windows of the render batch, for this frame's counts
+    /// (read at "readcounts render"). `index` is the host step "windows <capacity>"; returns the index
+    /// of "endwindows". The recorded steps in between are the baked frame's loop: its calls are the
+    /// templates, and a "train" step among them is the frame's training step, deferred to the first
+    /// window's network sync.
+    size_t runWindows(size_t index, bool trainPart)
+    {
+        const uint32_t capacity = (uint32_t)std::stoul(bake.program[index].host.at(1));
+        size_t end = index + 1;
+        std::string trainBatch;
+        for (; end < bake.program.size(); end++)
+        {
+            const Step& s = bake.program[end];
+            if (s.isCall) continue;
+            if (s.host[0] == "endwindows") break;
+            if (s.host[0] == "train") trainBatch = s.host.at(1);
+        }
+        if (end == bake.program.size()) fail("the bake's render windows have no end");
+        Batch& b = batches.at("render");
+        if (capacity == 0) fail("the bake's render windows have no capacity");
+        bool pendingTrain = trainPart && !trainBatch.empty();
+        const uint32_t total = b.specSize + b.diffSize;
+        uint32_t begin = 0;
+        do
+        {
+            const uint32_t count = std::min(total - begin, capacity);
+            Window w;
+            w.specBegin = std::min(begin, b.specSize);
+            w.specCount = std::min(count, b.specSize - w.specBegin);
+            w.diffBegin = begin - w.specBegin;
+            w.diffCount = count - w.specCount;
+            if (begin != 0) dispatchWindowCall(*windowCompact, b, w, UINT32_MAX);
+            if (w.specCount != 0)
+            {
+                if (!windowSpatial) fail("the bake has no ClusterSpatialReuse call for a frame with specular pixels");
+                dispatchWindowCall(*windowSpatial, b, w, w.specCount);
+            }
+            // An empty render window still owes the online optimizer its update.
+            if (count != 0 || pendingTrain)
+            {
+                flush();   // the host and the networks read what the passes wrote
+                if (pendingTrain)
+                {
+                    if (training) train(batches.at(trainBatch));
+                    pendingTrain = false;
+                }
+                if (count != 0) inferRows(b, w.specCount, w.diffCount);
+            }
+            dispatchWindowCall(*windowResolve, b, w, UINT32_MAX);
+            begin += count;
+        } while (begin < total);
+        return end;
+    }
+
     void runFrame(double seconds)
     {
         timings.clear();
@@ -1028,7 +1199,7 @@ struct Runtime::State
         const bool renderPart = mode == RenderMode::Render || mode == RenderMode::OnlineTrain;
         // Falcor updates the schedule before the frame's training step, with the events since the
         // last training frame; the baked frame keeps its values.
-        if (trainPart && trainSectionEnd > 0)
+        if (trainPart && hasTrainPart)
         {
             if (useSchedule && frame > 0) schedule.advance(pendingEvents);
             pendingEvents = 0;
@@ -1036,12 +1207,14 @@ struct Runtime::State
         for (size_t index = 0; index < bake.program.size(); index++)
         {
             const Step& step = bake.program[index];
-            if (!(index < trainSectionEnd ? trainPart : renderPart)) continue;
+            if (!(isTrainStep(step) ? trainPart : renderPart)) continue;
             if (step.isCall)
             {
                 Call& call = bake.calls.at(step.step);
                 if (!settings.postFilter && (call.pass == "PostFilterPass" || call.pass == "PostFXAAPass" || call.pass == "IsolatedHighlightPass"))
                     continue;
+                // NeuralRadiosity::render runs the half-resolution mirror rays only with Mirror Albedo on.
+                if (!settings.mirrorAlbedo && call.pass == "MirrorAlbedoHalf") continue;
                 uint32_t dims[3] = {call.dims[0], call.dims[1], call.dims[2]};
                 prepare(call, dims);
                 if (call.pass == "ConeTrace")
@@ -1116,6 +1289,14 @@ struct Runtime::State
             {
                 savePreviousFrame();
             }
+            else if (what == "windows")
+            {
+                index = runWindows(index, trainPart);
+            }
+            else if (what == "endwindows")
+            {
+                // The end of a loop that was not run: only its training step was (Train mode).
+            }
             else if (what == "clearstats")
             {
                 // NeuralRadiosity::coneTraceScreenPass clears the ray budget's counters before every dispatch.
@@ -1169,6 +1350,13 @@ bool Runtime::hasPostFilter() const { return s->hasPostFilter; }
 bool Runtime::hasLights() const { return s->hasLights; }
 bool Runtime::hasRenderPath() const { return s->hasRenderPath; }
 bool Runtime::clusterReuse() const { return s->clusterReuse; }
+
+const char* Runtime::clusterMode() const
+{
+    if (!s->clusterReuse) return "K-Means";
+    if (s->bake.value("cluster.standalone", 0) != 0) return "ClusterRolling";
+    return s->bake.value("cluster.fixedDirections", 0) != 0 ? "ClusterReuse+Rolling" : "ClusterReuse";
+}
 void Runtime::clearHistory() { s->clearClusterHistory = true; }
 const ClusterClock& Runtime::clusterClock() const { return s->clusterClock; }
 bool Runtime::animated() const { return s->bake.track.samples > 0; }
@@ -1279,7 +1467,7 @@ bool Runtime::set(const std::string& name, double value)
         if (!s->hasPostFilter) s->settings.postFilter = false;
         if (s->bake.track.samples == 0) s->settings.animate = s->settings.cameraAnimated = false;
         if (!s->hasRenderPath) s->settings.mode = s->settings.mode == RenderMode::Idle ? RenderMode::Idle : RenderMode::Train;
-        else if (s->trainSectionEnd == 0 && s->settings.mode != RenderMode::Idle) s->settings.mode = RenderMode::Render;
+        else if (!s->hasTrainPart && s->settings.mode != RenderMode::Idle) s->settings.mode = RenderMode::Render;
         if (s->settings.cameraAnimated && !wasAnimated) s->reapplySample = true;
         return true;
     }

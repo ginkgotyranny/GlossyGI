@@ -29,7 +29,10 @@ names. It also repairs the SPIR-V in place where Falcor's Slang leaves out what 
     element <step> <set> <binding> <index> uniform <bytes> <file>
     element <step> <set> <binding> <index> accel|null
     host <step> clearcounts <batch> | prefixsum <batch> diff|spec <count> | infer <batch> | train <batch>
-    host <step> readcounts <batch> | saveprev        the cluster-reuse path (BakeExport.cpp)
+    host <step> readcounts <batch> | saveprev | clearstats     the cluster-reuse path (BakeExport.cpp)
+    host <step> windows <capacity> ... endwindows    the render batch's loop over its windows; in between, the baked
+                                                     frame's loop: "infer render <specBegin> <specCount> <diffBegin>
+                                                     <diffCount>" per window and the deferred "train lhs"
     named <role> <bufferId>                          <batch>.<member>, or cluster.<member> for the cluster-reuse state
     namedtexture <role> <textureId>                  cluster.prevPos and the other previous-frame copies
     value <name> <number>

@@ -42,8 +42,8 @@ bash ohos/app/tools/deploy.sh --no-build --args "--scene=cornell-box --variant=a
 ## Scenes
 
 The scenes are the desktop's: every folder of `media/scenes` with a scene file, in the variants
-`run.bat` offers, static (`scene-v4.pyscene`) and anim (`scene-animation.pyscene`). That is nine
-scenes and fourteen bakes (teapot has no scene file, on the desktop either). `bake_scene.py` bakes
+`run.bat` offers, static (`scene-v4.pyscene`) and anim (`scene-animation.pyscene`). That is ten
+scenes and fifteen bakes since sibenik (teapot has no scene file, on the desktop either). `bake_scene.py` bakes
 them; an animated one also gets its track, the scene's data over one loop of its animation, which the
 runtime plays back (`ohos/README.md`, "Scenes, animation and the camera").
 
@@ -61,14 +61,15 @@ Mogwai for this project, as far as the phone has it:
 |---|---|---|
 | Scene | the scenes, static / anim, *Play Animation*, *Time Scale*, the animation time, *Rescan Scenes* | `run.bat`'s scene and variant, Mogwai's time controls |
 | Camera | *Camera Animated*, *Move Speed* (0.25x, 1x, 3x, 10x of the scene's camera speed), the camera's position and direction, *Reset Camera* | `--camera-anim`, Mogwai's camera controls (Ctrl and Shift change the speed by 0.25 and 10) |
-| NeuralRadiosity | *Render Mode* (Idle, Render, Train, Online Train), *Save / Load model state*, *Reset model*, *Use NEE*, *RHS Glossy Bounces*, *Diffuse Trains On Glossy*, *Mirror Albedo*, *Env Color Encoding*, *Post Filter*, *FXAA*, the batch sizes, whether the render path is the cluster-reuse one, *Clear History* | the pass's panel (`NeuralRadiosity::renderUI`) |
+| NeuralRadiosity | *Render Mode* (Idle, Render, Train, Online Train), *Save / Load model state*, *Reset model*, *Use NEE*, *RHS Glossy Bounces*, *Diffuse Trains On Glossy*, *Mirror Albedo*, *Env Color Encoding*, *Post Filter*, *FXAA*, the batch sizes, the specular cluster mode the bake was made in (the desktop's *Specular Clusters* / *Mode*: `ClusterReuse+Rolling` by default), *Clear History* | the pass's panel (`NeuralRadiosity::renderUI`) |
 | Training Schedule | *Enable*, heat and hold, learning rate and EMA decay now, the events, every schedule setting, *Reset schedule* | the pass's "Training Schedule" group |
 | Frame Times | the frame and each recorded segment of it | Mogwai's profiler |
 
 - A switch the bake cannot honour is grey: no animation in a static scene, no NEE switch without lights.
-  The desktop's other panel entries change what Falcor compiles (ray counts, cluster reuse on or
-  off and its tunables) and need a new bake: a bake holds the render path Falcor ran, with the
-  desktop's default the cluster-reuse one (`NCR_ENABLE_CLUSTER_REUSE` in `NCRConfig.h`).
+  The desktop's other panel entries change what Falcor compiles or allocates (ray counts, cluster
+  reuse on or off, its mode and tunables) and need a new bake: a bake holds the render path Falcor
+  ran, with the desktop's default the cluster-reuse one (`NCR_ENABLE_CLUSTER_REUSE` in `NCRConfig.h`)
+  in the mode `ClusterReuse+Rolling` (`bake_scene.py --props "{'clusterMode': 'ClusterReuse'}"` bakes another).
 - *Train* runs only the training part, with the baked shaders (the desktop's Train mode compiles
   ConeTrace for more rays).
 - *Save model state* writes `<files>/models/<scene>-<variant>.ckpt`; *Load model state* restarts the

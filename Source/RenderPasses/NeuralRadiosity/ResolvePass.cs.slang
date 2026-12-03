@@ -66,23 +66,30 @@ struct ResolvePass
         // on the Maleoon 955 driver (ohos/probes/gpu, test "readback").
         float4 color = gColor[pixel];
 
-        if (specActive[pixIdx] != 0)
+        // Which rows of this window hold the pixel, if any; a pixel without a network row belongs to
+        // the first window. The pass decides this first and leaves in one place: with a `return` inside
+        // each branch, the Maleoon 955 driver zeroed `color` for the pixels without a row whenever
+        // their subgroup (two rows of 16 pixels) also held a diffuse pixel of the window, so emitters
+        // lost their rim (ohos/README.md).
+        const bool spec = specActive[pixIdx] != 0;
+        const bool diff = !spec && diffActive[pixIdx] != 0;
+        uint row = 0;
+        bool inWindow = specBegin == 0 && diffBegin == 0;
+        if (spec)
         {
-            const uint specIdx = specIndex[pixIdx] - specBegin;
-            if (specIdx >= specSize) return;
-            color *= specColor[specIdx].toFloat4();
-            gColor[pixel] = color;
+            row = specIndex[pixIdx] - specBegin;
+            inWindow = row < specSize;
         }
-        else if (diffActive[pixIdx] != 0)
+        else if (diff)
         {
-            const uint row = diffIndex[pixIdx] - diffBegin;
-            if (row >= diffSize) return;
-            const uint diffIdx = diffColorOffset + row;
-            color *= diffColor[diffIdx].toFloat4();
-            gColor[pixel] = color;
+            row = diffIndex[pixIdx] - diffBegin;
+            inWindow = row < diffSize;
         }
+        if (!inWindow) return;
 
-        else if (specBegin != 0 || diffBegin != 0) return;
+        if (spec) color *= specColor[row].toFloat4();
+        else if (diff) color *= diffColor[diffColorOffset + row].toFloat4();
+        if (spec || diff) gColor[pixel] = color;
 
         if (savePrevPos != 0) prevPosRoughness[pixel] = float4(gPos[pixel].xyz, gRoughness[pixel]);
         tempColor[pixel] = color;

@@ -538,6 +538,7 @@ private:
     /// shader and bindings, since later frames of the replay run it. Recorded with zero items.
     void bakeSkippedPass(const ref<ComputePass>& pPass, const char* name);
     void bakeHost(const std::string& step);
+    bool bakeRecording() const;   // this frame is being recorded
     void bakeExport(RenderContext* pRenderContext);
     const char* batchRole(const RayBatchBuffer* pBatch) const;
     /// Animated scenes (NCR_BAKE_TRACK_RATE): every frame after the baked one adds a sample to the

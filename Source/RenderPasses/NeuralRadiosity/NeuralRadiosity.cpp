@@ -1354,6 +1354,8 @@ void NeuralRadiosity::render(RenderContext* pRenderContext, const RenderData& re
 
         const uint32_t total = batch.specSize + batch.diffSize;
         uint32_t begin = 0;
+        // The loop below depends on this frame's counts; the phone's runtime runs its own from here to "endwindows".
+        bakeHost(fmt::format("windows {}", capacity));
         do
         {
             const uint32_t count = std::min(total - begin, capacity);
@@ -1361,7 +1363,8 @@ void NeuralRadiosity::render(RenderContext* pRenderContext, const RenderData& re
             const uint32_t specCount = std::min(count, batch.specSize - specBegin);
             const RenderIOWindow window{specBegin, specCount, begin - specBegin, count - specCount};
             if (begin) compactPass(pRenderContext, renderData, window);
-            if (specCount) clusterSpatialReusePass(pRenderContext, renderData, window);
+            // A bake of a frame without specular pixels still records the pass, with zero items.
+            if (specCount || (begin == 0 && bakeRecording())) clusterSpatialReusePass(pRenderContext, renderData, window);
             // An empty render window still owes the online optimizer its update.
             if (count || pendingUpdate)
             {
@@ -1382,6 +1385,7 @@ void NeuralRadiosity::render(RenderContext* pRenderContext, const RenderData& re
             resolvePass(pRenderContext, renderData, window);
             begin += count;
         } while (begin < total);
+        bakeHost("endwindows");
     }
     else
     {
@@ -2179,6 +2183,12 @@ void NeuralRadiosity::clusterSpatialReusePass(RenderContext* pRenderContext, con
     bindPrefiltEnv(var);
 
     mpScene->bindShaderDataForRaytracing(pRenderContext, var["gScene"]);
+
+    if (window.specCount == 0)
+    {
+        bakeSkippedPass(mpClusterSpatialReuse, "ClusterSpatialReuse");
+        return;
+    }
 
     executePass(pRenderContext, mpClusterSpatialReuse, "ClusterSpatialReuse", uint3(window.specCount, 1, 1));
 }
