@@ -279,6 +279,9 @@ struct Runtime::State
     Settings settings;
     bool hasPostFilter = false, hasLights = false, hasRenderPath = false;
     bool hasTrainPart = false;        // the recorded frame has steps of the training part (isTrainStep)
+    // The bake was made with diffuseGI = baked: rough surfaces take their radiance from the table its
+    // shaders read (NeuralRadiosity's DiffuseCache), and DiffNet is neither queried nor trained.
+    bool diffuseBaked = false;
     // The render batch in windows (the recorded frame has the host step "windows"): the calls its loop is run with.
     bool windowed = false;
     Call* windowCompact = nullptr;    // CompactPass: the recorded first call, used for every window
@@ -323,6 +326,7 @@ struct Runtime::State
         const auto start = std::chrono::steady_clock::now();
         bake.load();
         std::printf("bake %ux%u (Falcor frame %u) loaded in %.0f ms\n", bake.width, bake.height, bake.frameCount, msSince(start));
+        diffuseBaked = bake.value("diffuseGI.baked", 0) != 0;
         outputTexture = bake.textureBoundAs("gColor");
 
         // The model: the bake's own state, or a checkpoint loaded the way Falcor loads one.
@@ -372,8 +376,13 @@ struct Runtime::State
             // Bakes before the stage4-ver5 snapshot only say whether the render batch shares its buffers.
             b.ioLayout = (uint32_t)bake.value(prefix + "ioLayout", bake.value(prefix + "sharedIO") != 0 ? 1 : 0);
             b.ioChunks = std::max(1u, (uint32_t)bake.value(prefix + "ioChunks", 1));
+            // Diffuse GI from the baked table: the passes give no row to the diffuse network (readCounts checks it).
+            if (diffuseBaked) b.needDiff = false;
             batches[role] = b;
         }
+        if (diffuseBaked)
+            std::printf("diffuse GI: the baked table (%.1f MB, cell %.4f), read by FirstSmoothPass and SampleRHS; the diffuse network gets no rows\n",
+                        bake.value("diffuseGI.tableBytes", 0) / (1024.0 * 1024.0), bake.value("diffuseGI.cellSize", 0));
 
         const std::string& networks = options.networks;
         if (networks != "tiles" && networks != "npu" && networks != "rows") fail("unknown networks mode " + networks);
@@ -845,6 +854,8 @@ struct Runtime::State
     void readCounts(Batch& b)
     {
         const uint32_t* counts = bake.buffer(b.role + ".counts").as<uint32_t>();
+        if (diffuseBaked && counts[0] != 0)
+            fail(format("the %s batch has %u diffuse rows, but the bake's diffuse GI is the baked table", b.role.c_str(), counts[0]));
         b.diffSize = b.needDiff ? counts[0] : 0;
         b.specSize = b.needSpec ? counts[1] : 0;
     }
@@ -1350,6 +1361,7 @@ bool Runtime::hasPostFilter() const { return s->hasPostFilter; }
 bool Runtime::hasLights() const { return s->hasLights; }
 bool Runtime::hasRenderPath() const { return s->hasRenderPath; }
 bool Runtime::clusterReuse() const { return s->clusterReuse; }
+bool Runtime::diffuseBaked() const { return s->diffuseBaked; }
 
 const char* Runtime::clusterMode() const
 {

@@ -69,6 +69,10 @@ def main():
             key = f"{name}_{kind}"
             start = before[key].astype(np.float64)
             a, b = ours[key].astype(np.float64) - start, falcor[key].astype(np.float64) - start
+            if not a.any() and not b.any():
+                # Neither run trained this block: the diffuse network of a bake whose diffuse GI is the baked table.
+                print(f"  ok   {key:16s} unchanged here and in Falcor")
+                continue
             cosine = float(a @ b / max(np.linalg.norm(a) * np.linalg.norm(b), 1e-30))
             ok = cosine >= MIN_COSINE
             failures += 0 if ok else 1

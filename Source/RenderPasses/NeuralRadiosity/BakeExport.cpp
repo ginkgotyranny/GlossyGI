@@ -792,6 +792,18 @@ void NeuralRadiosity::bakeExport(RenderContext* pRenderContext)
     baker.record("value numSpecRays {}", mNumSpecRays);
     baker.record("value numRHS {}", mNumRHS);
     baker.record("value clusterReuse {}", useClusterReuse() ? 1 : 0);
+    // Diffuse GI from the baked table (diffuseGI = baked): the table's two buffers are bound to
+    // FirstSmoothPass and SampleRHS and travel with the bake like any other input (they are not
+    // "named": a named buffer is one the passes write). What the runtime has to know is that no
+    // batch has diffuse rows then.
+    const bool diffuseBaked = mDiffuseBaked && mDiffuseCache.ready();
+    baker.record("value diffuseGI.baked {}", diffuseBaked ? 1 : 0);
+    if (diffuseBaked)
+    {
+        baker.record("value diffuseGI.tableBytes {}", mDiffuseCache.tableBytes());
+        baker.record("value diffuseGI.cellSize {}", mDiffuseCache.info().cellSize);
+        baker.record("value diffuseGI.resolution {}", mDiffuseCache.info().resolution);
+    }
     if (useClusterReuse())
     {
         // The state the cluster-reuse passes keep from frame to frame. The replay starts it empty

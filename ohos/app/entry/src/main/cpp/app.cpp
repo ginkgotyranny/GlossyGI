@@ -14,12 +14,13 @@
 // to <files>/ncr.log and to hilog (tag NCR).
 //
 // Scenes are baked by ohos/tools/bake_scene.py and live on the phone as <files>/scenes/<scene>/<variant>
-// (variant: static or anim; ohos/app/tools/push_scenes.sh puts them there) or, bundled in the HAP,
+// (variant: static or anim, and static-dgi or anim-dgi for the same scene file baked with diffuse GI
+// from the offline table instead of the diffuse network; ohos/app/tools/push_scenes.py puts them there) or, bundled in the HAP,
 // as <files>/ncr/scenes/... The panel picks one; the render thread takes the current runtime down
 // and brings the next one up. The device and the swapchain stay.
 //
-// Launch arguments (one string, --name=value or --flag): --scene=<name> and --variant=static|anim
-// (default: the scene of the last run, else the first one found), --networks=npu|tiles,
+// Launch arguments (one string, --name=value or --flag): --scene=<name>, --variant=static|anim and
+// --diffuse-gi=nn|baked (default: the scene of the last run, else the first one found), --networks=npu|tiles,
 // --model=bake|<checkpoint path>, --train-tile=<n>, --no-train, --copy-tiles, --cpu-prefix-sum,
 // --loss=<every n frames>, --log-every=<n frames>, --set=<name>:<value>[,<name>:<value>...] (settings
 // of the panel, see Runtime::settingNames), --dt=<seconds> (animation step per frame instead of the
@@ -267,8 +268,14 @@ std::vector<SceneEntry> findScenes(const std::string& filesDir)
                 if (fileExists(dir + "/" + variant + "/replay.txt")) add(scene, variant, dir + "/" + variant);
         }
     }
-    std::sort(scenes.begin(), scenes.end(), [](const SceneEntry& a, const SceneEntry& b) {
-        return a.scene != b.scene ? a.scene < b.scene : a.variant > b.variant;   // static before anim
+    // static, anim, then the two with the baked diffuse GI table (static-dgi, anim-dgi).
+    auto rank = [](const std::string& variant) {
+        const bool table = variant.size() > 4 && variant.compare(variant.size() - 4, 4, "-dgi") == 0;
+        return (table ? 2 : 0) + (variant.rfind("static", 0) == 0 ? 0 : 1);
+    };
+    std::sort(scenes.begin(), scenes.end(), [&](const SceneEntry& a, const SceneEntry& b) {
+        if (a.scene != b.scene) return a.scene < b.scene;
+        return rank(a.variant) != rank(b.variant) ? rank(a.variant) < rank(b.variant) : a.variant < b.variant;
     });
     return scenes;
 }
@@ -862,10 +869,11 @@ void runScene(App& app, const SceneEntry& scene)
         json += format(",\"frame\":%u,\"frameMs\":%.2f,\"presentMs\":%.2f,\"smoothMs\":%.2f,\"trainSteps\":%u,\"events\":%u", runtime.bakedFrame() + frame,
                        runtime.lastFrameMs(), presentMs, shownMs, runtime.trainSteps(), runtime.lastEvents());
         json += format(",\"caps\":{\"animated\":%s,\"postFilter\":%s,\"lights\":%s,\"renderPath\":%s,\"train\":%s,\"savedModel\":%s,"
-                       "\"clusterReuse\":%s,\"clusterMode\":\"%s\"}",
+                       "\"clusterReuse\":%s,\"clusterMode\":\"%s\",\"diffuseBaked\":%s,\"diffuseTableMB\":%.1f,\"diffuseCell\":%.5f}",
                        runtime.animated() ? "true" : "false", runtime.hasPostFilter() ? "true" : "false", runtime.hasLights() ? "true" : "false",
                        runtime.hasRenderPath() ? "true" : "false", runtime.trains() ? "true" : "false", fileExists(app.modelPath(scene)) ? "true" : "false",
-                       runtime.clusterReuse() ? "true" : "false", runtime.clusterMode());
+                       runtime.clusterReuse() ? "true" : "false", runtime.clusterMode(), runtime.diffuseBaked() ? "true" : "false",
+                       runtime.bakeValue("diffuseGI.tableBytes", 0.0) / (1024.0 * 1024.0), runtime.bakeValue("diffuseGI.cellSize", 0.0));
         json += ",\"settings\":{";
         bool firstSetting = true;
         for (const std::string& setting : Runtime::settingNames())
@@ -947,9 +955,13 @@ void renderLoop(const std::string& filesDir, NativeResourceManager* resources, c
     std::printf("%zu baked scenes on the phone\n", app.scenes.size());
     if (app.args.count("scene"))
     {
+        // --diffuse-gi=baked: the bake of the same scene file made with the diffuse GI table (<variant>-dgi).
         const std::string scene = app.arg("scene", "");
-        app.wanted = scene + "/" + app.arg("variant", "static");
-        if (!app.find(app.wanted) && !app.args.count("variant") && app.find(scene + "/anim")) app.wanted = scene + "/anim";
+        const std::string gi = app.arg("diffuse-gi", "nn");
+        if (gi != "nn" && gi != "baked") fail("--diffuse-gi is nn or baked, not " + gi);
+        const std::string suffix = gi == "baked" ? "-dgi" : "";
+        app.wanted = scene + "/" + app.arg("variant", "static") + suffix;
+        if (!app.find(app.wanted) && !app.args.count("variant") && app.find(scene + "/anim" + suffix)) app.wanted = scene + "/anim" + suffix;
     }
     else
     {

@@ -704,9 +704,15 @@ private:
             std::memset(b.data, 0, (size_t)size);
             if (bufferLoaded[id])
             {
-                const std::vector<char> data = readFile(dir + "/data/buffer" + std::to_string(id) + ".bin");
-                std::memcpy(b.data, data.data(), std::min<size_t>(data.size(), (size_t)size));
-                loadedBytes += data.size();
+                // Straight into the buffer's memory: a baked diffuse GI table is hundreds of megabytes.
+                const std::string path = dir + "/data/buffer" + std::to_string(id) + ".bin";
+                std::ifstream f(path, std::ios::binary | std::ios::ate);
+                if (!f) fail("cannot read " + path);
+                const size_t bytes = std::min<size_t>((size_t)f.tellg(), (size_t)size);
+                f.seekg(0);
+                f.read(static_cast<char*>(b.data), (std::streamsize)bytes);
+                if (!f.good()) fail("cannot read " + path);
+                loadedBytes += bytes;
             }
             else
             {

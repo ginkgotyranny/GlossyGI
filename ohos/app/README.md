@@ -25,13 +25,14 @@ From the repository root, in Git Bash, with DevEco Studio installed (its hvigor,
 used; `DEVECO_HOME` overrides the location) and the phone connected over hdc:
 
 ```bash
-python ohos/tools/bake_scene.py --all            # Falcor bakes every scene and variant: ohos/_build/scenes/<scene>/<static|anim>
+python ohos/tools/bake_scene.py --all            # Falcor bakes every scene and variant: ohos/_build/scenes/<scene>/<static|anim>[-dgi]
 python ohos/npu/export_models.py --only inf_256x256 --only _train_4096 --om    # the NPU models, once
 bash ohos/app/tools/native_check.sh              # compiles the native library alone (quick check)
 bash ohos/app/tools/build_hap.sh                 # assets -> rawfile, signing -> build-profile.json5, hvigor
 bash ohos/app/tools/deploy.sh                    # build, install, start, wait 30 s, log and screenshot
 python ohos/app/tools/push_scenes.py             # the baked scenes onto the phone (after the first install)
 bash ohos/app/tools/deploy.sh --no-build --args "--scene=cornell-box --variant=anim --save-at=60" --pull-out 60
+bash ohos/app/tools/deploy.sh --no-build --args "--scene=sponza --diffuse-gi=baked"      # the bake with the diffuse GI table
 ```
 
 `deploy.sh` leaves the app's log in `ohos/_build/app.log` and a screenshot in
@@ -47,7 +48,13 @@ scenes and fifteen bakes since sibenik (teapot has no scene file, on the desktop
 them; an animated one also gets its track, the scene's data over one loop of its animation, which the
 runtime plays back (`ohos/README.md`, "Scenes, animation and the camera").
 
-They do not go into the HAP (60 to 400 MB each): `push_scenes.py` puts them into the app's files
+A scene file that has a diffuse GI table baked offline (`bake_gi.bat`, the file `<scene file>.dgi`
+on the desktop) is baked a second time with it, as the variant `static-dgi` or `anim-dgi`: ten more
+bakes, twenty-five in all. In such a bake rough surfaces take their radiance from the table, which
+travels in the bake (110 to 370 MB), and the diffuse network is neither queried nor trained
+(`ohos/README.md`, "Diffuse GI from the baked table").
+
+They do not go into the HAP (60 to 470 MB each): `push_scenes.py` puts them into the app's files
 folder, `<files>/scenes/<scene>/<variant>`, and skips what is already there unchanged. The app lists
 what it finds there when it starts, or when *Rescan Scenes* is tapped. `sync_assets.py --scene
 <scene>/<variant>` can still bundle one into the HAP (`<files>/ncr/scenes`).
@@ -59,12 +66,16 @@ Mogwai for this project, as far as the phone has it:
 
 | Section | Controls | Desktop counterpart |
 |---|---|---|
-| Scene | the scenes, static / anim, *Play Animation*, *Time Scale*, the animation time, *Rescan Scenes* | `run.bat`'s scene and variant, Mogwai's time controls |
+| Scene | the scenes, static / anim, *Diffuse GI* (network / baked), *Play Animation*, *Time Scale*, the animation time, *Rescan Scenes* | `run.bat`'s scene, variant and `--diffuse-gi`, Mogwai's time controls |
 | Camera | *Camera Animated*, *Move Speed* (0.25x, 1x, 3x, 10x of the scene's camera speed), the camera's position and direction, *Reset Camera* | `--camera-anim`, Mogwai's camera controls (Ctrl and Shift change the speed by 0.25 and 10) |
 | NeuralRadiosity | *Render Mode* (Idle, Render, Train, Online Train), *Save / Load model state*, *Reset model*, *Use NEE*, *RHS Glossy Bounces*, *Diffuse Trains On Glossy*, *Mirror Albedo*, *Env Color Encoding*, *Post Filter*, *FXAA*, the batch sizes, the specular cluster mode the bake was made in (the desktop's *Specular Clusters* / *Mode*: `ClusterReuse+Rolling` by default), *Clear History* | the pass's panel (`NeuralRadiosity::renderUI`) |
 | Training Schedule | *Enable*, heat and hold, learning rate and EMA decay now, the events, every schedule setting, *Reset schedule* | the pass's "Training Schedule" group |
 | Frame Times | the frame and each recorded segment of it | Mogwai's profiler |
 
+- *Diffuse GI* switches between the two bakes of the scene file, which restarts the scene; *baked* is
+  grey where the phone has no bake with the table. The NeuralRadiosity section says which one runs
+  (the desktop's "Diffuse GI: baked table, cell ..., ... MB" line), and *Diffuse Trains On Glossy* is
+  grey with the table, where the diffuse network has nothing to train on.
 - A switch the bake cannot honour is grey: no animation in a static scene, no NEE switch without lights.
   The desktop's other panel entries change what Falcor compiles or allocates (ray counts, cluster
   reuse on or off, its mode and tunables) and need a new bake: a bake holds the render path Falcor
@@ -100,6 +111,7 @@ started from the home screen the app has none and uses the defaults.
 | Argument | Default | |
 |---|---|---|
 | `--scene=<name>`, `--variant=static\|anim` | the last scene run, else the first found | a scene on the phone; without `--variant` the static one, else anim |
+| `--diffuse-gi=nn\|baked` | `nn` | with `--scene`: the bake with the diffuse network, or the one with the diffuse GI table (`<variant>-dgi`) |
 | `--set=<name>:<value>[,...]` | | settings of the panel and the schedule by name (`ncr_replay --list-settings` lists them), e.g. `--set=cameraAnimated:0,mode:1` |
 | `--dt=<seconds>` | the clock | animation time per frame, for runs that must repeat exactly |
 | `--networks=npu\|tiles` | `npu` | `tiles` runs the MLPs on the CPU (for comparisons) |

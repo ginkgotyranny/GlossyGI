@@ -3,12 +3,14 @@
 
     python ohos/app/tools/push_scenes.py [<scene>[/<variant>] ...] [--scenes <dir>] [--force] [--list]
 
-Without names: every packed bake under ohos/_build/scenes (ohos/tools/bake_scene.py --all). A scene
+Without names: every packed bake under ohos/_build/scenes (ohos/tools/bake_scene.py --all). A variant
+is static or anim, and static-dgi or anim-dgi for the bake with the diffuse GI table. A scene
 whose files on the phone are those of the bake is skipped (--force sends it anyway). --list shows
 what is on the phone. The app must have been installed once, so that its files folder exists; a
 running app sees new scenes after "Rescan Scenes" in its panel.
 
-The scenes are not in the HAP: a bake is 60 to 400 MB and there are fourteen of them. Only the files
+The scenes are not in the HAP: a bake is 60 to 400 MB (up to 600 MB with a diffuse GI table) and
+there are twenty-five of them. Only the files
 the runtime reads are sent (ohos/tools/bake_files.py), as one tar per scene over hdc.
 HDC overrides the path of hdc. Standard library only.
 """
@@ -66,7 +68,7 @@ def main():
     # The packed bakes: <scenes>/<scene>/<variant>/replay.txt.
     bakes = []
     for scene in sorted(os.listdir(args.scenes)) if os.path.isdir(args.scenes) else []:
-        for variant in ("static", "anim"):
+        for variant in ("static", "anim", "static-dgi", "anim-dgi"):
             if os.path.exists(os.path.join(args.scenes, scene, variant, "replay.txt")):
                 bakes.append((scene, variant))
     if args.names:

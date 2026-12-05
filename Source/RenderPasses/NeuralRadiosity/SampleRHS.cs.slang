@@ -355,6 +355,12 @@ struct SampleRHS
 
         // RHS supervision queries the diffuse network at the vertex the loop stopped on.
         uint diffAct = path.isActive() ? 1 : 0;
+#if DIFFUSE_CACHE
+        // With the table no path asks the network. One that is still active here ran out of bounces
+        // before it met a rough surface (between mirrors: 7 of 262,144 paths in a frame of bathroom);
+        // its colour is zero, and its row would be the only kind the unused diffuse network gets.
+        diffAct = 0;
+#endif
 
         // Write outputs
         rhsColor[rayIdx] = float4(color, 0.f);

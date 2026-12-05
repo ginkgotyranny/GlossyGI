@@ -153,13 +153,29 @@ struct Device
         VK_CHECK(vkCreateInstance(&ici, nullptr, &instance));
         if (options.createSurface) surface = options.createSurface(instance);
 
-        // The first device that has ray queries (a desktop may list an integrated GPU as well).
+        // A device that has ray queries. A desktop may list an integrated GPU as well, and in an order
+        // that changes (2026-12-05: a laptop's integrated Radeon came first, has ray queries too, and
+        // the replays stopped matching Falcor's frames to the bit): discrete GPUs are tried first, and
+        // NCR_REPLAY_GPU, a part of a device's name, limits the choice to the devices it names.
         uint32_t count = 0;
         vkEnumeratePhysicalDevices(instance, &count, nullptr);
         std::vector<VkPhysicalDevice> devices(count);
         vkEnumeratePhysicalDevices(instance, &count, devices.data());
+        const char* wantedName = std::getenv("NCR_REPLAY_GPU");
+        std::vector<VkPhysicalDevice> ordered;
+        for (int discrete = 1; discrete >= 0; discrete--)
+        {
+            for (VkPhysicalDevice candidate : devices)
+            {
+                VkPhysicalDeviceProperties p;
+                vkGetPhysicalDeviceProperties(candidate, &p);
+                if ((p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) != (discrete == 1)) continue;
+                if (wantedName && *wantedName && !std::strstr(p.deviceName, wantedName)) continue;
+                ordered.push_back(candidate);
+            }
+        }
         std::vector<const char*> enabled;
-        for (VkPhysicalDevice candidate : devices)
+        for (VkPhysicalDevice candidate : ordered)
         {
             uint32_t n = 0;
             vkEnumerateDeviceExtensionProperties(candidate, nullptr, &n, nullptr);

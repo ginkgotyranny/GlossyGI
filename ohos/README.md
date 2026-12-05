@@ -55,7 +55,8 @@ ohos/tools/display_check.py    the image the runtime shows (tone mapped, 8-bit) 
 ohos/tools/image_matrix.py     the same frame from several runs (Falcor on D3D12 or Vulkan, the runtime on the PC or the phone), pairwise
 ohos/tools/bake_files.py       the files of a bake the runtime reads (what goes to the phone)
 ohos/tools/bake_scene.py       one command from a scene to a packed bake: runs Falcor, then bake_pack.py; static and
-                               anim variants, an animated scene with its track; --all bakes every scene
+                               anim variants, an animated scene with its track, --diffuse-gi baked for the bake
+                               with the diffuse GI table; --all bakes every scene
 ohos/tools/track_check.py      an animated bake's track against the scene of a later frame of another Falcor run
 ohos/app/                      the HarmonyOS app (HAP): the runtime behind an XComponent, with the panel, scene
                                choice and touch camera; its own README.md
@@ -570,6 +571,105 @@ What the numbers mean:
 One bake of that day crashed Falcor in its first frame (veach-ajar static, exit 0xC0000005) while
 four other Mogwai processes were using the GPU; alone it baked at once.
 
+### Diffuse GI from the baked table (2026-12-05)
+
+On the desktop the pass property `diffuseGI` = `baked` (`run.bat --diffuse-gi baked`, `CLAUDE.md`,
+"Baked diffuse GI") replaces the diffuse network by a world-space table baked offline
+(`bake_gi.bat <scene> [anim]`, the file `<scene file>.dgi`): rough pixels and the ends of the training
+paths read it, and DiffNet is neither queried nor trained. The phone has the same choice since
+2026-12-05, as a second bake of the scene file:
+
+```bash
+python ohos/tools/bake_scene.py bathroom static --diffuse-gi baked    # -> ohos/_build/scenes/bathroom/static-dgi
+python ohos/tools/bake_scene.py --all                                 # every scene file, and again with its table where it has one
+python ohos/app/tools/push_scenes.py
+bash ohos/app/tools/deploy.sh --no-build --args "--scene=bathroom --diffuse-gi=baked"
+```
+
+A table is two buffers of 32-bit words (hash keys, six RGB9E5 values per slot) that Falcor binds to
+FirstSmoothPass and SampleRHS as a member of their parameter blocks. The bake writes them like any
+other bound buffer and their uniforms (origin, cell size, slot count) with the blocks, so the
+runtime needs no code for the lookup: it runs in the baked SPIR-V. What the runtime does for it:
+
+| What | In Falcor | In the runtime |
+|---|---|---|
+| No batch has diffuse rows | RandomSmooth, SampleRHS and FirstSmoothPass set no diffuse mask; `NRModel` skips a network without rows, in inference and in training, and takes no optimizer step for it | the bake says so (`value diffuseGI.baked 1`, with the table's size and cell); the batches then need no diffuse tiles, encode passes or training buffers, and a count of diffuse rows other than zero is an error (`readCounts`) |
+| The table in memory | uploaded once | read from the bake's file straight into the buffer's memory (`Bake::createResources`; 113 to 368 MB) |
+| Glossy bounces on training paths | `rhsGlossyBounces` defaults to 2 with the table (0 with the network) | the baked value; the panel's *RHS Glossy Bounces* changes it as before |
+| Which variant runs | `--diffuse-gi nn\|baked` | a variant of its own, `<scene>/static-dgi` or `anim-dgi`, next to the bake with the network; the app's *Diffuse GI* row (network / baked) and `--diffuse-gi=baked` pick it; a model saved from it is `<scene>-<variant>-dgi.ckpt` |
+
+Ten scene files have a table, so the phone has twenty-five bakes: the fifteen with the network and
+`static-dgi` of bathroom, cornell-box, kitchen, living-room and veach-ajar, `anim-dgi` of bathroom2,
+dining-room, living-room-2, sibenik and sponza (260 to 470 MB each on the phone, 3.7 GB together;
+all twenty-five: 5.9 GB). In those five animated scenes only the camera moves: dining-room's sun and
+sponza's Buddha were made to stand still on 2026-12-05 (`MovingSun` / `MovingBuddha = False` in their
+scene files), because their tables hold the scene as it is at time 0; their bakes with the network
+were made again as well, and their tracks now hold the camera alone.
+
+One change to the desktop shaders came out of it. A path that leaves its loop still active without
+having met a rough surface (mirror after mirror to the last bounce: 7 of 262,144 RHS paths in a frame
+of bathroom) used to ask the diffuse network for a row at the origin, with the colour zero. With
+the table that row was the only one the unused network got; FirstSmoothPass and SampleRHS now set no
+diffuse mask at all inside `#if DIFFUSE_CACHE`. Nothing changes in a picture.
+
+Checked on the PC (the GPU Falcor ran on, MLPs on the CPU), bathroom `static-dgi` at 640x360, online
+training from a fresh model, the project's defaults (`ohos/_build/s6`):
+
+| | |
+|---|---|
+| Frame 0 against Falcor | G-buffer, masks and counts identical (0 diffuse, 130,412 specular render rows; 14,333 training rows); image 59.5 dB |
+| 31 frames against Falcor's frame 30 | schedule and clock equal; weight updates 0.9995 (primary grid), 0.9998-0.9999 (cluster grid, SpecNet); DiffNet unchanged in both; image 48.6 dB |
+
+On the phone (Maleoon 955, MLPs on the NPU), the same day:
+
+| | |
+|---|---|
+| Pipelines | all 16 passes of a bake with the table are created (10 s the first time); the 178 MB table loads with the scene |
+| bathroom, frame 0 against Falcor | same triangle in 99.999% of the pixels; render counts equal, 14,331 of Falcor's 14,333 training rows; image 54.1 dB |
+| bathroom, 31 frames against Falcor's frame 30 | schedule and clock equal; weight updates 0.994-0.995 (primary grid), 0.998 (cluster grid), 0.998-0.999 (SpecNet); DiffNet unchanged; image 45.6 dB; 205 ms a frame |
+| sponza `anim-dgi` on its camera path, frames 120 / 360 / 600 (4, 12, 20 s) against Falcor's bakes of those frames | image 42.2 / 39.6 / 41.9 dB (the PC runtime at frame 360: 41.6 dB); rough pixels 55.9 / 56.1 / 56.4 dB with the mean within 0.05%; glossy pixels 40.1 / 38.7 / 41.0 dB (PC runtime 40.7 dB) |
+| dining-room `anim-dgi`, the same three frames | image 44.9 / 48.9 / 43.9 dB; rough pixels 50.3 / 65.7 / 48.8 dB with the mean within 0.02%; glossy pixels 41.4 / 42.9 / 40.9 dB |
+| The app, all ten scenes with the table, 40 s each | no error; the pictures as on the desktop (`ohos/_build/s6/tour`) |
+
+The rough pixels, which the table decides, are the same picture on the phone as in Falcor. Before
+the post filter the PC runtime's rough pixels are Falcor's to the bit (sponza, frame 360: none of
+144,636 differs), so the lookup itself is exact; the phone's differ by 0.13% of their mean there
+(its texture filtering and arithmetic), and the numbers above, taken after the post filter, also
+hold what the filter carries over from glossy neighbours. In two of dining-room's views the two
+GPUs hit another triangle in 0.2-0.4% of the pixels (a strip along the skirting board; probably
+surfaces lying in one place, as on sibenik's capitals; not looked into). The glossy pixels differ as
+two training runs do. `ohos/_build/s6/views/<scene>/montage.png` shows the three views side by side.
+
+Frame times in the app, the same day and the same way (40 s from start, the last 30 frames; ms per frame):
+
+| Scene | With the network | With the table |
+|---|---|---|
+| bathroom | 243 | 177 |
+| bathroom2 (anim) | 229 | 158 |
+| cornell-box | 182 | 101 |
+| dining-room (anim) | 206 | 131 |
+| kitchen | 215 | 139 |
+| living-room | 228 | 166 |
+| living-room-2 (anim) | 251 | 194 |
+| sibenik (anim) | 205 | 120 |
+| sponza (anim) | 230 | 150 |
+| veach-ajar | 203 | 112 |
+
+A frame is 57 to 93 ms shorter: no RHS inference (four DiffNet tiles and their grid lookups), no
+DiffNet training tiles, no diffuse rows in the render windows. What the table costs on the phone, one
+frame of bathroom with every pass submitted on its own (`--per-pass`, which itself lengthens the
+frame to 257 ms): FirstSmoothPass 18 ms where it was 2.3 ms (230,400 lookups into a 178 MB table),
+SampleRHS 52 ms, of it about 17 ms for the two glossy bounces (34 ms with `--set rhsGlossyBounces=0`,
+frame 239 ms). Not looked into further.
+
+Two things seen on the way that are not the phone's: (1) on a laptop the PC replayer had picked the
+integrated GPU, which has ray queries too and had moved to the front of the device list; its
+G-buffers differ from Falcor's in their last places (same triangle in 99.997% of the pixels), so every
+"identical" above failed until `Device::create` preferred discrete GPUs (`NCR_REPLAY_GPU=<part of a
+name>` picks one). (2) sibenik's camera path passes through geometry for two samples at 31.3 s
+(samples 938 and 939 of 960): those frames are black in Falcor as well, and on the phone they take
+22 ms because nothing is shaded or trained.
+
 ### After a change of `NCRConfig.h`
 
 The desktop keeps alternative presets next to the header (`NCRConfig-stage3.h` is the one before
@@ -578,7 +678,7 @@ build would skip it) and building Falcor:
 
 ```bash
 E:/MyProjects/MRRCGI/.venv/Scripts/python ohos/npu/export_models.py --only inf_256x256 --only _train_ --om   # if a network size changed
-python ohos/tools/bake_scene.py --all            # every scene again, with the new defaults
+python ohos/tools/bake_scene.py --all            # every scene again, with the new defaults (and with its diffuse GI table where it has one)
 bash ohos/app/tools/deploy.sh                    # the models are in the HAP
 python ohos/app/tools/push_scenes.py             # the scenes are not
 ```
@@ -769,7 +869,8 @@ not destroy the surface in these runs (Home keeps it), so that path has run only
 
 The phone runs the desktop's scenes: every folder of `media/scenes` with a scene file, as static
 (`scene-v4.pyscene`) and animated (`scene-animation.pyscene`) variant, the choice `run.bat` offers.
-Nine scenes, fourteen bakes of 250 to 430 MB, of which 80 to 260 MB go to the phone (ten and fifteen with sibenik, below). The app has a
+Nine scenes, fourteen bakes of 250 to 430 MB, of which 80 to 260 MB go to the phone (ten and fifteen with sibenik, below;
+twenty-five with the bakes that take their diffuse GI from the baked table, above). The app has a
 panel like the desktop's (scene, variant, camera path, animation playback; the NeuralRadiosity panel;
 the training schedule; frame times, see `ohos/app/README.md`) and moves the camera by touch.
 
@@ -910,4 +1011,6 @@ triangle, was suspected first and is fine (test `load16`).
    The stage4-ver5 snapshot and the ray budget change (2026-12-02): render windows, the shared network
    buffers, the deferred training step, the Rolling modes' depth bank, Mirror Albedo at half
    resolution; checked on the PC and on the phone, and D3D12, Vulkan and the phone compared (above).
+   Diffuse GI from the table baked offline (2026-12-05): a second bake per scene file that has a
+   table, picked in the app's panel; checked on the PC and on the phone, from several views (above).
    Next, when frame rate matters again: sample counts for the phone, training across frames.

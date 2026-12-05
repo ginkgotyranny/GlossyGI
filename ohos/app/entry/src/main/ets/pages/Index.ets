@@ -33,6 +33,9 @@ interface Caps {
   savedModel: boolean;
   clusterReuse: boolean;
   clusterMode: string;
+  diffuseBaked: boolean;     // the bake's diffuse GI is the offline table, not the diffuse network
+  diffuseTableMB: number;
+  diffuseCell: number;
 }
 
 interface ScheduleState {
@@ -368,7 +371,34 @@ struct Index {
     if (name === 'clusterReuse') {
       return caps.clusterReuse;
     }
+    if (name === 'diffNet') {
+      // What only concerns the diffuse network has nothing to act on with the baked table.
+      return caps.diffuseBaked !== true;
+    }
     return true;
+  }
+
+  // The desktop's "Diffuse GI" line: what rough surfaces take their radiance from, fixed by the bake.
+  diffuseGIText(): string {
+    const caps: Caps | undefined = this.state.caps;
+    if (caps === undefined || caps.diffuseBaked !== true) {
+      return 'Diffuse GI: network (DiffNet), trained online';
+    }
+    return 'Diffuse GI: baked table, cell ' + caps.diffuseCell.toFixed(4) + ', ' + caps.diffuseTableMB.toFixed(1) + ' MB';
+  }
+
+  // A variant is the scene file (static, anim), with "-dgi" when it was baked with the diffuse GI table.
+  baseOf(variant: string): string {
+    return variant.endsWith('-dgi') ? variant.substring(0, variant.length - 4) : variant;
+  }
+
+  tableOf(variant: string): boolean {
+    return variant.endsWith('-dgi');
+  }
+
+  hasBase(scene: string, base: string): boolean {
+    const variants: string[] = this.variantsOf(scene);
+    return variants.indexOf(base) >= 0 || variants.indexOf(base + '-dgi') >= 0;
   }
 
   // The desktop's Specular Clusters / Mode, which is fixed by the bake.
@@ -395,8 +425,18 @@ struct Index {
     if (variants.length === 0) {
       return;
     }
-    const chosen: string = variants.indexOf(variant) >= 0 ? variant : variants[0];
-    entry.command('scene', scene + '/' + chosen);
+    // What was asked for; else the same scene file with the other diffuse GI; else the other scene
+    // file with the same diffuse GI; else whatever the scene has.
+    const base: string = this.baseOf(variant);
+    const other: string = base === 'static' ? 'anim' : 'static';
+    const suffix: string = this.tableOf(variant) ? '-dgi' : '';
+    const wanted: string[] = [variant, this.tableOf(variant) ? base : base + '-dgi', other + suffix, variants[0]];
+    for (let i = 0; i < wanted.length; i++) {
+      if (variants.indexOf(wanted[i]) >= 0) {
+        entry.command('scene', scene + '/' + wanted[i]);
+        return;
+      }
+    }
   }
 
   sceneText(): string {
@@ -634,12 +674,35 @@ struct Index {
             .height(28)
             .margin({ left: 4 })
             .padding({ left: 10, right: 10 })
-            .backgroundColor(variant === (this.state.variant ?? '') ? ACCENT : IDLE)
-            .enabled(this.variantsOf(this.state.scene ?? '').indexOf(variant) >= 0)
+            .backgroundColor(variant === this.baseOf(this.state.variant ?? '') ? ACCENT : IDLE)
+            .enabled(this.hasBase(this.state.scene ?? '', variant))
             .onClick(() => {
-              this.pickScene(this.state.scene ?? '', variant);
+              this.pickScene(this.state.scene ?? '', variant + (this.tableOf(this.state.variant ?? '') ? '-dgi' : ''));
             })
         }, (variant: string) => variant)
+      }
+      .width('100%')
+      .height(38)
+
+      // run.bat's --diffuse-gi: the diffuse network, or the table baked offline (a bake of its own).
+      Row() {
+        Text('Diffuse GI')
+          .fontSize(13)
+          .fontColor(TEXT)
+          .layoutWeight(1)
+        ForEach(['network', 'baked'], (gi: string) => {
+          Button(gi)
+            .fontSize(12)
+            .height(28)
+            .margin({ left: 4 })
+            .padding({ left: 10, right: 10 })
+            .backgroundColor((gi === 'baked') === this.tableOf(this.state.variant ?? '') ? ACCENT : IDLE)
+            .enabled(this.variantsOf(this.state.scene ?? '')
+              .indexOf(this.baseOf(this.state.variant ?? '') + (gi === 'baked' ? '-dgi' : '')) >= 0)
+            .onClick(() => {
+              this.pickScene(this.state.scene ?? '', this.baseOf(this.state.variant ?? '') + (gi === 'baked' ? '-dgi' : ''));
+            })
+        }, (gi: string) => gi)
       }
       .width('100%')
       .height(38)
@@ -687,12 +750,13 @@ struct Index {
       this.Line({ text: this.infoText(2) })
       this.Check('Use NEE', 'useNEE', 'lights')
       this.Stepper('RHS Glossy Bounces', 'rhsGlossyBounces', 1, 0, 8, 0)
-      this.Check('Diffuse Trains On Glossy', 'diffTrainOnGlossy', '')
+      this.Check('Diffuse Trains On Glossy', 'diffTrainOnGlossy', 'diffNet')
       this.Check('Mirror Albedo', 'mirrorAlbedo', '')
       this.Choice('Env Color Encoding', 'envColorEncoding', ENV_ENCODINGS)
       this.Check('Post Filter', 'postFilter', 'postFilter')
       this.Check('FXAA', 'fxaa', 'fxaa')
       this.Line({ text: 'Specular clusters: ' + this.clusterModeText() + ' (as baked)' })
+      this.Line({ text: this.diffuseGIText() })
       Flex({ wrap: FlexWrap.Wrap }) {
         this.Action('Clear History', 'clearHistory', 'clusterReuse')
       }

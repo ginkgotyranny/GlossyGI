@@ -3040,9 +3040,6 @@ void NeuralRadiosity::prepareDiffuseCache(RenderContext* pRenderContext, const R
         path += ".dgi";
     }
 
-    if (std::getenv("NCR_BAKE_DIR"))
-        warnDiffuseCache("NeuralRadiosity: NCR_BAKE_DIR is set, but the OpenHarmony runtime has no diffuse GI table; bake phone scenes with diffuseGI = 'nn'.");
-
     // The table is baked offline (bake_gi.bat, which sets diffuseCacheRebake) and only read here.
     std::string error = "rebake requested";
     if (mDiffuseCacheRebake || !mDiffuseCache.load(path, error))

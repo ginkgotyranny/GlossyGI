@@ -231,11 +231,11 @@ struct FirstSmoothPass
         uint diffAct = (path.isActive() && (roughness > kSpecularRoughnessThreshold)) ? 1 : 0;
 #if DIFFUSE_CACHE
         // A rough pixel takes its radiance from the table and gets no network row.
-        if (baked)
-        {
-            color *= bakedReflectance * diffuseCache.eval(bakedPos, bakedNormal);
-            diffAct = 0;
-        }
+        if (baked) color *= bakedReflectance * diffuseCache.eval(bakedPos, bakedNormal);
+        // Nor does any other pixel. One that left the loop still active (mirror after mirror, to the
+        // last bounce) has the colour zero and would be a row at the origin, the only kind of row the
+        // unused diffuse network would get.
+        diffAct = 0;
 #endif
         uint specAct = (path.isActive() && (roughness <= kSpecularRoughnessThreshold)) ? 1 : 0;
 

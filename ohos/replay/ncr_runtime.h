@@ -158,6 +158,11 @@ public:
     /// The render path is the cluster-reuse one: the specular cone clusters come from a per-pixel
     /// history that is carried from frame to frame.
     bool clusterReuse() const;
+    /// The bake was made with the pass's diffuseGI = baked: rough surfaces take their radiance from the
+    /// table baked offline (bake_gi.bat), which the bake carries as two buffers its shaders read; the
+    /// diffuse network gets no rows and is not trained. bakeValue("diffuseGI.tableBytes") and
+    /// ("diffuseGI.cellSize") describe the table.
+    bool diffuseBaked() const;
     /// The specular cluster mode the bake was made in (the desktop's clusterMode): "ClusterReuse",
     /// "ClusterReuse+Rolling" or "ClusterRolling"; "K-Means" without cluster reuse.
     const char* clusterMode() const;
