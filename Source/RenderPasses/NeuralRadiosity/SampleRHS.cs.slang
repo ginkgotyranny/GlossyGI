@@ -55,6 +55,14 @@ RWStructuredBuffer<uint> rhsDiffIndex;
 #define NUM_RHS NCR_NUM_RHS_INIT
 #endif
 
+// 1: a path ends with a lookup in the baked diffuse GI table instead of a query of the diffuse network.
+#ifndef DIFFUSE_CACHE
+#define DIFFUSE_CACHE 0
+#endif
+#if DIFFUSE_CACHE
+import DiffuseCache;
+#endif
+
 
 struct SampleRHS
 {
@@ -86,6 +94,9 @@ struct SampleRHS
     bool useAnalyticLights = false;
     bool useEnvLights = false;
     EmissiveLightSampler emissiveSampler;
+#if DIFFUSE_CACHE
+    DiffuseCache diffuseCache;
+#endif
 
     void generatePath(const uint idx, out PathState path)
     {
@@ -179,6 +190,16 @@ struct SampleRHS
         float3 normal = float3(0.f);
         float3 albedo = float3(0.f);
         float roughness = 1.f;
+
+#if DIFFUSE_CACHE
+        // What the path's last vertex looks up in the baked table.
+        // The lookup itself runs after the loop. Inside it, in a scene with two material types
+        // (kitchen), the pass wrote nothing at all on Vulkan (NVIDIA 5070 Ti; D3D12 was fine).
+        bool baked = false;
+        float3 bakedPos = float3(0.f);
+        float3 bakedNormal = float3(0.f);
+        float3 bakedReflectance = float3(0.f);
+#endif
 
         // NEE terms of every scatter vertex, already times the path throughput.
         float3 direct = float3(0.f);
@@ -280,6 +301,12 @@ struct SampleRHS
                         bsdfProperties.specularReflectionAlbedo : bsdfProperties.diffuseReflectionAlbedo;
 
                     color = path.thp;
+#if DIFFUSE_CACHE
+                    baked = true;
+                    bakedPos = sd.posW;
+                    bakedNormal = diffuseCacheNormal(sd);
+                    bakedReflectance = diffuseCacheReflectance(bsdfProperties, sd);
+#endif
                     break;
                 }
 
@@ -316,6 +343,15 @@ struct SampleRHS
         {
             path.terminate();
         }
+
+#if DIFFUSE_CACHE
+        // The table completes the path's radiance; an inactive path asks for no network row.
+        if (baked)
+        {
+            color *= bakedReflectance * diffuseCache.eval(bakedPos, bakedNormal);
+            path.terminate();
+        }
+#endif
 
         // RHS supervision queries the diffuse network at the vertex the loop stopped on.
         uint diffAct = path.isActive() ? 1 : 0;

@@ -8,11 +8,19 @@ def render_graph_PathTracer():
     #   NCR_MIRROR_ALBEDO    the pass's "Mirror Albedo" box
     #   NCR_TRAIN_SCHEDULE   "Enable" under "Training Schedule": the learning rate and EMA decay follow
     #                        the heat; off keeps the hot values
+    #   NCR_DIFFUSE_GI       nn | baked (default nn): baked takes diffuse GI from a world-space table
+    #                        instead of the diffuse network (static scenes; the table is baked offline
+    #                        with bake_gi.bat / scripts/bake_diffuse_gi.py and only read here)
+    #   NCR_RHS_GLOSSY_BOUNCES  the pass's rhsGlossyBounces (default 0)
     props = {}
     if "NCR_MIRROR_ALBEDO" in os.environ:
         props["enableMirrorAlbedo"] = os.environ["NCR_MIRROR_ALBEDO"] == "1"
     if "NCR_TRAIN_SCHEDULE" in os.environ:
         props["enableTrainSchedule"] = os.environ["NCR_TRAIN_SCHEDULE"] == "1"
+    if "NCR_DIFFUSE_GI" in os.environ:
+        props["diffuseGI"] = os.environ["NCR_DIFFUSE_GI"]
+    if "NCR_RHS_GLOSSY_BOUNCES" in os.environ:
+        props["rhsGlossyBounces"] = int(os.environ["NCR_RHS_GLOSSY_BOUNCES"])
 
     NeuralRadiosity = createPass("NeuralRadiosity", props)
     g.addPass(NeuralRadiosity, "NeuralRadiosity")

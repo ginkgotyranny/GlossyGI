@@ -9,6 +9,7 @@
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <random>
+#include <sstream>
 
 namespace
 {
@@ -44,6 +45,7 @@ namespace
 
     // Program files.
     const std::string kFirstSmoothPassFile = "RenderPasses/NeuralRadiosity/FirstSmoothPass.cs.slang";
+    const std::string kBakeDiffuseFile = "RenderPasses/NeuralRadiosity/BakeDiffuse.cs.slang";
     const std::string kCompactPassFile = "RenderPasses/NeuralRadiosity/CompactPass.cs.slang";
     const std::string kResolvePassFile = "RenderPasses/NeuralRadiosity/ResolvePass.cs.slang";
     const std::string kPostFilterPassFile = "RenderPasses/NeuralRadiosity/PostFilterPass.cs.slang";
@@ -145,6 +147,25 @@ namespace
     const char kUseNEE[] = "useNEE";
     const char kDiffTrainOnGlossy[] = "diffTrainOnGlossy";
     const char kRandomTrainDir[] = "randomTrainDir";
+    // Diffuse GI from a baked table instead of the diffuse network (static scenes).
+    const char kDiffuseGI[] = "diffuseGI";
+    const char kDiffuseCachePath[] = "diffuseCachePath";
+    const char kDiffuseCacheTrainNetwork[] = "diffuseCacheTrainNetwork";
+    const char kDiffuseCacheRebake[] = "diffuseCacheRebake";
+    const char kDiffuseCacheResolution[] = "diffuseCacheResolution";
+    const char kDiffuseCacheLevels[] = "diffuseCacheLevels";
+    const char kDiffuseCacheIterations[] = "diffuseCacheIterations";
+    const char kDiffuseCacheSamplesPerCell[] = "diffuseCacheSamplesPerCell";
+    const char kDiffuseCacheGatherPasses[] = "diffuseCacheGatherPasses";
+    const char kDiffuseCacheLines[] = "diffuseCacheLines";
+    const char kDiffuseCacheMinWeight[] = "diffuseCacheMinWeight";
+    const char kDiffuseCacheDenoise[] = "diffuseCacheDenoise";
+    const char kDiffuseCacheDiffuseLobes[] = "diffuseCacheDiffuseLobes";
+    const char kDiffuseCacheSampling[] = "diffuseCacheSampling";
+    const char kDiffuseCacheViewpoints[] = "diffuseCacheViewpoints";
+    const char kDiffuseCacheSeeds[] = "diffuseCacheSeeds";
+    const char kDiffuseCacheBakeIfMissing[] = "diffuseCacheBakeIfMissing";
+    const char kDiffuseCacheMaxValue[] = "diffuseCacheMaxValue";
     const char kRhsGlossyBounces[] = "rhsGlossyBounces";
     const char kEnableTrainSchedule[] = "enableTrainSchedule";
     const char kTrainLrHot[] = "trainLrHot";
@@ -319,6 +340,15 @@ NeuralRadiosity::NeuralRadiosity(ref<Device> pDevice, const Properties& props) :
 {
     if (props.has(kVCDAction)) setVCDAction(props[kVCDAction]);
     else if (props.has(kVCDRecovery)) setVCDAction(bool(props[kVCDRecovery]) ? NCR_VCD_ADJUST_THRESHOLDS : NCR_VCD_CLEAR);
+    // With the baked diffuse table a training path passes two glossy surfaces before it ends, unless
+    // told otherwise: the table knows no view direction, so it cannot say what a glossy surface
+    // reflects, which the diffuse network (trained on glossy samples) could. Measured in bathroom, seven
+    // views: the glossy pixels are 0.5-3.2 dB below the network's with 0 and within 0.4 dB with 2.
+    if (props.has(kDiffuseGI) && !props.has(kRhsGlossyBounces))
+    {
+        const std::string mode = props[kDiffuseGI];
+        if (mode == "baked") mRhsGlossyBounces = 2;
+    }
     for (const auto& [key, value] : props)
     {
         if (key == "clusterMode") continue; // Apply after reading legacy flags.
@@ -342,6 +372,65 @@ NeuralRadiosity::NeuralRadiosity(ref<Device> pDevice, const Properties& props) :
             mDiffTrainOnGlossy = value;
         else if (key == kRandomTrainDir)
             mRandomTrainDir = value;
+        else if (key == kDiffuseGI)
+        {
+            const std::string mode = value;
+            FALCOR_CHECK(mode == "nn" || mode == "baked", "NeuralRadiosity: diffuseGI is 'nn' or 'baked', not '{}'", mode);
+            mDiffuseBaked = mode == "baked";
+        }
+        else if (key == kDiffuseCachePath)
+        {
+            const std::string path = value;
+            mDiffuseCachePath = path;
+        }
+        else if (key == kDiffuseCacheRebake)
+            mDiffuseCacheRebake = value;
+        else if (key == kDiffuseCacheTrainNetwork)
+            mDiffuseCacheTrainNetwork = value;
+        else if (key == kDiffuseCacheResolution)
+            mDiffuseCacheResolution = value;
+        else if (key == kDiffuseCacheLevels)
+            mDiffuseCacheLevels = value;
+        else if (key == kDiffuseCacheIterations)
+            mDiffuseCacheIterations = value;
+        else if (key == kDiffuseCacheSamplesPerCell)
+            mDiffuseCacheSamplesPerCell = value;
+        else if (key == kDiffuseCacheGatherPasses)
+            mDiffuseCacheGatherPasses = value;
+        else if (key == kDiffuseCacheLines)
+            mDiffuseCacheLines = value;
+        else if (key == kDiffuseCacheMinWeight)
+            mDiffuseCacheMinWeight = value;
+        else if (key == kDiffuseCacheDenoise)
+            mDiffuseCacheDenoise = value;
+        else if (key == kDiffuseCacheDiffuseLobes)
+            mDiffuseCacheDiffuseLobes = value;
+        else if (key == kDiffuseCacheSampling)
+        {
+            const std::string mode = value;
+            FALCOR_CHECK(mode == "walk" || mode == "lines", "NeuralRadiosity: diffuseCacheSampling is 'walk' or 'lines', not '{}'", mode);
+            mDiffuseCacheWalk = mode == "walk";
+        }
+        else if (key == kDiffuseCacheSeeds)
+            mDiffuseCacheSeeds = value;
+        else if (key == kDiffuseCacheViewpoints)
+        {
+            // "x y z; x y z; ..."
+            const std::string text = value;
+            mDiffuseCacheViewpoints.clear();
+            std::istringstream points(text);
+            std::string point;
+            while (std::getline(points, point, ';'))
+            {
+                std::istringstream numbers(point);
+                float3 p;
+                if (numbers >> p.x >> p.y >> p.z) mDiffuseCacheViewpoints.push_back(p);
+            }
+        }
+        else if (key == kDiffuseCacheBakeIfMissing)
+            mDiffuseCacheBakeIfMissing = value;
+        else if (key == kDiffuseCacheMaxValue)
+            mDiffuseCacheMaxValue = value;
         else if (key == kRhsGlossyBounces)
             mRhsGlossyBounces = value;
         else if (key == kEnableTrainSchedule)
@@ -615,6 +704,22 @@ Properties NeuralRadiosity::getProperties() const
     props[kUseNEE] = mUseNEE;
     props[kDiffTrainOnGlossy] = mDiffTrainOnGlossy;
     props[kRandomTrainDir] = mRandomTrainDir;
+    props[kDiffuseGI] = mDiffuseBaked ? "baked" : "nn";
+    if (!mDiffuseCachePath.empty()) props[kDiffuseCachePath] = mDiffuseCachePath;
+    props[kDiffuseCacheTrainNetwork] = mDiffuseCacheTrainNetwork;
+    props[kDiffuseCacheResolution] = mDiffuseCacheResolution;
+    props[kDiffuseCacheLevels] = mDiffuseCacheLevels;
+    props[kDiffuseCacheIterations] = mDiffuseCacheIterations;
+    props[kDiffuseCacheSamplesPerCell] = mDiffuseCacheSamplesPerCell;
+    props[kDiffuseCacheGatherPasses] = mDiffuseCacheGatherPasses;
+    props[kDiffuseCacheLines] = mDiffuseCacheLines;
+    props[kDiffuseCacheMinWeight] = mDiffuseCacheMinWeight;
+    props[kDiffuseCacheDenoise] = mDiffuseCacheDenoise;
+    props[kDiffuseCacheDiffuseLobes] = mDiffuseCacheDiffuseLobes;
+    props[kDiffuseCacheSampling] = mDiffuseCacheWalk ? "walk" : "lines";
+    props[kDiffuseCacheSeeds] = mDiffuseCacheSeeds;
+    props[kDiffuseCacheBakeIfMissing] = mDiffuseCacheBakeIfMissing;
+    props[kDiffuseCacheMaxValue] = mDiffuseCacheMaxValue;
     props[kRhsGlossyBounces] = mRhsGlossyBounces;
     props[kEnableTrainSchedule] = mEnableTrainSchedule;
     props[kTrainLrHot] = mTrainLrHot;
@@ -795,6 +900,8 @@ void NeuralRadiosity::execute(RenderContext* pRenderContext, const RenderData& r
 
     mVarsChanged = false;
 
+    if (mDiffuseBaked && !mDiffuseCache.ready()) prepareDiffuseCache(pRenderContext, renderData);
+
     bakeBegin();
 
     const bool diagnose = mDiagnosticInterval && ((mFrameCount + 1) % mDiagnosticInterval == 0 || mFrameCount == 0);
@@ -824,6 +931,13 @@ void NeuralRadiosity::execute(RenderContext* pRenderContext, const RenderData& r
 void NeuralRadiosity::renderUI(Gui::Widgets& widget)
 {
     widget.text(fmt::format("Frame count: {}", mFrameCount));
+    if (mDiffuseBaked)
+    {
+        // A startup choice (`diffuseGI`): the shaders are compiled for it.
+        widget.text(mDiffuseCache.ready()
+            ? fmt::format("Diffuse GI: baked table, cell {:.4f}, {:.1f} MB", mDiffuseCache.info().cellSize, double(mDiffuseCache.tableBytes()) / (1024.0 * 1024.0))
+            : std::string("Diffuse GI: baked table (not loaded yet)"));
+    }
     if (widget.dropdown("Render Mode", mRenderMode))
     {
         mVarsChanged = true;
@@ -1134,6 +1248,8 @@ void NeuralRadiosity::renderClusterReuseUI(Gui::Widgets& group)
 void NeuralRadiosity::setScene(RenderContext* pRenderContext, const ref<Scene>& pScene)
 {
     mpScene = pScene;
+    mDiffuseCache = {};
+    mDiffuseCacheMotionWarned = false;
     mFullDiagnosticIO = false;
     mDiagnosticHistoryFrozen = false;
     mDiagnosticSpatialReuseLegacy = false;
@@ -1188,6 +1304,13 @@ void NeuralRadiosity::onSceneUpdates(RenderContext* pRenderContext, IScene::Upda
     using F = IScene::UpdateFlags;
     mClusterGeometryMoved |= is_set(sceneUpdates, F::GeometryMoved) ||
         is_set(sceneUpdates, F::CurvesMoved) || is_set(sceneUpdates, F::CustomPrimitivesMoved);
+    if (mDiffuseBaked && mDiffuseCache.ready() && !mDiffuseCacheMotionWarned &&
+        (mClusterGeometryMoved || is_set(sceneUpdates, F::LightsMoved) || is_set(sceneUpdates, F::LightIntensityChanged) ||
+         is_set(sceneUpdates, F::EnvMapChanged) || is_set(sceneUpdates, F::EnvMapPropertiesChanged)))
+    {
+        logWarning("NeuralRadiosity: geometry or lights changed, but diffuse GI comes from a table baked for the scene as it was loaded.");
+        mDiffuseCacheMotionWarned = true;
+    }
 
     // Neither camera nor geometry motion invalidates history wholesale. Clusters
     // carry world anchors that are validated one at a time against the current
@@ -1476,6 +1599,7 @@ void NeuralRadiosity::firstSmoothPass(RenderContext* pRenderContext, const Rende
     var["diffIndex"] = mpRenderBatch->diffIndex;
     var["specActive"] = mpRenderBatch->specActive;
     var["specIndex"] = mpRenderBatch->specIndex;
+    bindDiffuseCache(var["gFirstSmoothPass"]);
 
     mpScene->bindShaderDataForRaytracing(pRenderContext, var["gScene"]);
 
@@ -1737,6 +1861,7 @@ void NeuralRadiosity::sampleRHSForBatch(RenderContext* pRenderContext, const std
         var[name]["useAnalyticLights"] = true;
     }
 
+    bindDiffuseCache(var[name]);
     mpScene->bindShaderDataForRaytracing(pRenderContext, var["gScene"]);
 
     executePass(pRenderContext, mpSampleRHS, "SampleRHS", uint3(lhs->size * mNumRHS, 1, 1));
@@ -2884,6 +3009,253 @@ void NeuralRadiosity::bindScreenData(ShaderVar& var, const RenderData& renderDat
         var[channel.texname] = renderData.getTexture(channel.name);
 }
 
+void NeuralRadiosity::bindDiffuseCache(const ShaderVar& block) const
+{
+    if (mDiffuseBaked && mDiffuseCache.ready()) mDiffuseCache.bind(block["diffuseCache"]);
+}
+
+void NeuralRadiosity::prepareDiffuseCache(RenderContext* pRenderContext, const RenderData& renderData)
+{
+    std::filesystem::path path = mDiffuseCachePath;
+    if (path.empty())
+    {
+        path = mpScene->getPath();
+        FALCOR_CHECK(!path.empty(), "NeuralRadiosity: the scene has no file to put the diffuse GI table next to; set 'diffuseCachePath'");
+        path += ".dgi";
+    }
+
+    if (std::getenv("NCR_BAKE_DIR"))
+        logWarning("NeuralRadiosity: NCR_BAKE_DIR is set, but the OpenHarmony runtime has no diffuse GI table; bake phone scenes with diffuseGI = 'nn'.");
+
+    // The table is baked offline (bake_gi.bat, which sets diffuseCacheRebake) and only read here.
+    std::string error = "rebake requested";
+    if (mDiffuseCacheRebake || !mDiffuseCache.load(path, error))
+    {
+        FALCOR_CHECK(mDiffuseCacheRebake || mDiffuseCacheBakeIfMissing,
+            "NeuralRadiosity: diffuseGI = 'baked' needs the diffuse GI table '{}' ({}). Bake it first: bake_gi.bat <scene> "
+            "(or pass the property diffuseCacheBakeIfMissing to bake at startup).", path.string(), error);
+        logInfo("NeuralRadiosity: baking the diffuse GI table '{}' ({})", path.string(), error);
+        bakeDiffuseCache(pRenderContext, renderData, path);
+        mDiffuseCacheRebake = false;
+    }
+    else
+    {
+        // A table of another scene would light this one wrongly without any error.
+        const AABB& bounds = mpScene->getSceneBounds();
+        const float tolerance = 1e-3f * length(bounds.extent());
+        const auto& info = mDiffuseCache.info();
+        if (length(info.boundsMin - bounds.minPoint) > tolerance || length(info.boundsMax - bounds.maxPoint) > tolerance)
+            logWarning("NeuralRadiosity: the diffuse GI table '{}' was baked for other scene bounds; bake it again (bake_gi.bat).", path.string());
+    }
+    mDiffuseCache.upload(mpDevice);
+    logInfo("NeuralRadiosity: diffuse GI table '{}': {}", path.string(), mDiffuseCache.describe());
+    fmt::print("NeuralRadiosity: diffuse GI table '{}': {}\n", path.string(), mDiffuseCache.describe());
+    std::fflush(stdout);
+}
+
+void NeuralRadiosity::bakeDiffuseCache(RenderContext* pRenderContext, const RenderData& renderData, const std::filesystem::path& path)
+{
+    const auto startTime = std::chrono::steady_clock::now();
+    const auto secondsSince = [](std::chrono::steady_clock::time_point t) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count(); };
+
+    const AABB& bounds = mpScene->getSceneBounds();
+    const float3 extent = bounds.extent();
+    const uint32_t resolution = std::clamp(mDiffuseCacheResolution, 8u, DiffuseCache::kMaxCellsPerAxis - 2);
+    const float cellSize = std::max(extent.x, std::max(extent.y, extent.z)) / float(resolution);
+
+    // Slots of the GPU's sum table. A surface crosses a few cells per cell of its extent, so this
+    // many is ample for most scenes; a pass that runs out of slots is repeated with twice as many.
+    uint32_t slotCount = std::max(1u << 18, 8u * resolution * resolution);
+    ref<Buffer> pKeys, pSums;
+    ref<Buffer> pStats = mpDevice->createStructuredBuffer(sizeof(uint32_t), 6);
+    const auto readStats = [&](uint64_t& added, uint64_t& lost, uint64_t& cells)
+    {
+        uint32_t words[6] = {};
+        pStats->getBlob(words, 0, sizeof(words));
+        added = uint64_t(words[0]) | (uint64_t(words[1]) << 32);
+        lost = uint64_t(words[2]) | (uint64_t(words[3]) << 32);
+        cells = uint64_t(words[4]) | (uint64_t(words[5]) << 32);
+    };
+
+    // Where the walks start.
+    std::vector<float4> viewpoints;
+    for (const float3& p : mDiffuseCacheViewpoints) viewpoints.push_back(float4(p, 1.f));
+    if (viewpoints.empty()) viewpoints.push_back(float4(mpScene->getCamera()->getPosition(), 1.f));
+    ref<Buffer> pViewpoints = mpDevice->createStructuredBuffer(
+        sizeof(float4), uint32_t(viewpoints.size()), ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal, viewpoints.data(), false
+    );
+    const auto makePass = [&](bool gather, bool seeds)
+    {
+        ProgramDesc desc;
+        desc.addShaderModules(mpScene->getShaderModules());
+        desc.addTypeConformances(mpScene->getTypeConformances());
+        desc.addShaderLibrary(kBakeDiffuseFile).csEntry("main");
+        DefineList defines;
+        defines.add(mpScene->getSceneDefines());
+        defines.add(mpSampleGenerator->getDefines());
+        if (mpEmissiveSampler) defines.add(mpEmissiveSampler->getDefines());
+        defines.add(getShaderDefines(renderData));
+        defines.add("BAKE_GATHER", gather ? "1" : "0");
+        defines.add("BAKE_SEEDS", seeds ? "1" : "0");
+        defines.add("BAKE_DIFFUSE_LOBES", mDiffuseCacheDiffuseLobes ? "1" : "0");
+        defines.add("BAKE_WALK", mDiffuseCacheWalk ? "1" : "0");
+        ref<ComputePass> pPass = ComputePass::create(mpDevice, desc, defines, true);
+        ShaderVar var = pPass->getRootVar();
+        mpSampleGenerator->bindShaderData(var);
+        mpScene->bindShaderDataForRaytracing(pRenderContext, var["gScene"]);
+        var["bakeStats"] = pStats;
+        const auto name = "gBakeDiffuse";
+        var[name]["boundsMin"] = bounds.minPoint;
+        var[name]["boundsMax"] = bounds.maxPoint;
+        var[name]["sphereCenter"] = bounds.center();
+        var[name]["sphereRadius"] = 0.5f * length(extent) * 1.001f;
+        var[name]["maxValue"] = mDiffuseCacheMaxValue;
+        var[name]["useNEE"] = false;
+        if (mpEmissiveSampler)
+        {
+            var[name]["useNEE"] = mUseNEE;
+            mpEmissiveSampler->bindShaderData(var[name]["emissiveSampler"]);
+            var[name]["useEmissiveLights"] = true;
+        }
+        if (mpScene->getLightCount() > 0)
+        {
+            var[name]["useNEE"] = mUseNEE;
+            var[name]["useAnalyticLights"] = true;
+        }
+        return pPass;
+    };
+
+    // The walks start all over the space the given viewpoints can see into, not at them alone:
+    // three rounds, each taking points of the air the points of the round before look into; the
+    // bake starts from the last round's points. A table baked from one camera position then
+    // serves the others.
+    const size_t givenViewpoints = viewpoints.size();
+    if (mDiffuseCacheWalk && mDiffuseCacheSeeds > 0)
+    {
+        ref<ComputePass> pPass = makePass(false, true);
+        ShaderVar var = pPass->getRootVar();
+        ref<Buffer> pSeeds = mpDevice->createStructuredBuffer(sizeof(float4), mDiffuseCacheSeeds);
+        var["bakeSeeds"] = pSeeds;
+        var["gBakeDiffuse"]["lineCount"] = mDiffuseCacheSeeds;
+        std::vector<float4> seeds(mDiffuseCacheSeeds);
+        for (uint32_t round = 0; round < 3; ++round)
+        {
+            var["bakeViewpoints"] = pViewpoints;
+            var["gBakeDiffuse"]["viewpointCount"] = uint32_t(viewpoints.size());
+            var["gBakeDiffuse"]["iteration"] = 0x40000000u + round;
+            pPass->execute(pRenderContext, uint3(mDiffuseCacheSeeds, 1, 1));
+            pSeeds->getBlob(seeds.data(), 0, seeds.size() * sizeof(float4));
+            viewpoints.resize(givenViewpoints);
+            for (const float4& s : seeds)
+                if (s.w > 0.f) viewpoints.push_back(s);
+            pViewpoints = mpDevice->createStructuredBuffer(
+                sizeof(float4), uint32_t(viewpoints.size()), ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal, viewpoints.data(), false
+            );
+        }
+    }
+
+    const bool fixedLength = mDiffuseCacheIterations > 0;
+    fmt::print("NeuralRadiosity: diffuse GI bake: resolution {}, {} of {} {}, {} viewpoint(s) given, first ({:.3f}, {:.3f}, {:.3f}), {} start points\n",
+        resolution, fixedLength ? fmt::format("{} iterations", mDiffuseCacheIterations) : fmt::format("{} samples per cell, iterations", mDiffuseCacheSamplesPerCell),
+        mDiffuseCacheLines, mDiffuseCacheWalk ? "walks" : "lines", givenViewpoints, viewpoints[0].x, viewpoints[0].y, viewpoints[0].z, viewpoints.size());
+
+    // Pass 0 traces full paths. Every later pass is a final gather: a path ends at the first rough
+    // surface with the table of the pass before, which removes most of the noise of the long paths.
+    // The last pass is twice as long as each of the others. A pass ends when its cells hold enough
+    // samples on average: how many samples an iteration yields depends on the scene (a camera
+    // outside an open box loses most walks), and too few of them leave the table blurred and dark.
+    const uint32_t passCount = 1 + mDiffuseCacheGatherPasses;
+    const uint32_t lastIterations = passCount > 1 ? mDiffuseCacheIterations - mDiffuseCacheIterations / 2 : mDiffuseCacheIterations;
+    const uint32_t kMaxIterations = 2000000;
+    uint32_t iterationBase = 0;
+    for (uint32_t pass = 0; pass < passCount; ++pass)
+    {
+        const bool gather = pass > 0;
+        const bool last = pass + 1 == passCount;
+        const uint32_t iterations = !fixedLength ? kMaxIterations
+            : last ? lastIterations : std::max(1u, (mDiffuseCacheIterations - lastIterations) / (passCount - 1));
+        const uint64_t samplesPerCell = last ? mDiffuseCacheSamplesPerCell : std::max(1u, mDiffuseCacheSamplesPerCell / 2);
+
+        ref<ComputePass> pPass = makePass(gather, false);
+        ShaderVar var = pPass->getRootVar();
+        const auto name = "gBakeDiffuse";
+        // The table of the pass before. The program keeps its buffers alive; beginBake() below drops the host's copy.
+        if (gather) mDiffuseCache.bind(var[name]["diffuseCache"]);
+        var["bakeViewpoints"] = pViewpoints;
+        var[name]["viewpointCount"] = uint32_t(viewpoints.size());
+        var[name]["lineCount"] = mDiffuseCacheLines;
+
+        mDiffuseCache.beginBake(bounds, cellSize, mDiffuseCacheLevels);
+        var[name]["gridOrigin"] = mDiffuseCache.info().origin;
+        var[name]["invCellSize"] = 1.f / mDiffuseCache.info().cellSize;
+
+        uint64_t added = 0, lost = 0, cellCount = 0;
+        uint32_t iterationsDone = 0;
+        while (true)
+        {
+            const auto passTime = std::chrono::steady_clock::now();
+            if (!pKeys || pKeys->getElementCount() != slotCount)
+            {
+                pKeys = mpDevice->createStructuredBuffer(sizeof(uint32_t), slotCount);
+                pSums = mpDevice->createStructuredBuffer(sizeof(uint32_t), slotCount * DiffuseCache::kSumWordsPerSlot);
+            }
+            pRenderContext->clearUAV(pKeys->getUAV().get(), uint4(DiffuseCache::kEmpty));
+            pRenderContext->clearUAV(pSums->getUAV().get(), uint4(0));
+            pRenderContext->clearUAV(pStats->getUAV().get(), uint4(0));
+            var["bakeKeys"] = pKeys;
+            var["bakeSums"] = pSums;
+            var[name]["slotCount"] = slotCount;
+
+            // The counters are read every `checkEvery` iterations; every fourth reading is printed.
+            const uint32_t checkEvery = fixedLength ? std::max(1u, iterations / 16) : 250;
+            bool enough = false;
+            for (uint32_t i = 0; i < iterations && !enough; ++i)
+            {
+                var[name]["iteration"] = iterationBase + i;
+                pPass->execute(pRenderContext, uint3(mDiffuseCacheLines, 1, 1));
+                iterationsDone = i + 1;
+                const bool check = iterationsDone % checkEvery == 0 || iterationsDone == iterations;
+                if (check || iterationsDone % 8 == 0) pRenderContext->submit(check);
+                if (!check) continue;
+                readStats(added, lost, cellCount);
+                enough = !fixedLength && added >= samplesPerCell * cellCount;
+                if (enough || lost || iterationsDone == iterations || (iterationsDone / checkEvery) % 4 == 0)
+                {
+                    fmt::print("NeuralRadiosity: diffuse GI bake, pass {}/{} ({}), {} iterations, {} samples in {} cells ({} per cell), {:.1f} s\n",
+                        pass + 1, passCount, gather ? "final gather" : "path tracing", iterationsDone, added, cellCount,
+                        cellCount ? added / cellCount : 0, secondsSince(passTime));
+                    std::fflush(stdout);
+                }
+                if (lost) break;
+            }
+            if (!lost) break;
+            FALCOR_CHECK(slotCount < (1u << 25), "NeuralRadiosity: the diffuse GI bake needs more than {} cells; lower diffuseCacheResolution", slotCount);
+            slotCount *= 2;
+            fmt::print("NeuralRadiosity: diffuse GI bake: the sum table was full, repeating the pass with {} slots\n", slotCount);
+        }
+        iterationBase += iterationsDone;
+        if (!fixedLength && added < samplesPerCell * cellCount)
+            logWarning("NeuralRadiosity: the diffuse GI bake stopped at {} iterations with {} of {} samples per cell.", iterationsDone,
+                cellCount ? added / cellCount : 0, samplesPerCell);
+
+        {
+            std::vector<uint32_t> keys(slotCount), sums(size_t(slotCount) * DiffuseCache::kSumWordsPerSlot);
+            pKeys->getBlob(keys.data(), 0, keys.size() * sizeof(uint32_t));
+            pSums->getBlob(sums.data(), 0, sums.size() * sizeof(uint32_t));
+            mDiffuseCache.setSums(keys.data(), sums.data(), slotCount, added);
+        }
+        // Drop the pass first: its program holds the old table's buffers.
+        pPass = nullptr;
+        mDiffuseCache.finishBake(mDiffuseCacheMinWeight, mDiffuseCacheDenoise, iterationsDone);
+        if (pass + 1 < passCount) mDiffuseCache.upload(mpDevice);
+    }
+
+    mDiffuseCache.noteBake(resolution, mDiffuseCacheGatherPasses, float(secondsSince(startTime)));
+    mDiffuseCache.save(path);
+    fmt::print("NeuralRadiosity: diffuse GI bake finished in {:.1f} s\n", secondsSince(startTime));
+    std::fflush(stdout);
+}
+
 void NeuralRadiosity::bindPrefiltEnv(ShaderVar& var)
 {
     var["gPrefiltEnv"]["mipCount"] = mpPrefiltEnvCubemap ? mpPrefiltEnvCubemap->getMipCount() : 0u;
@@ -2959,6 +3331,7 @@ DefineList NeuralRadiosity::getShaderDefines(const RenderData& renderData) const
     // Add random smooth parameters
     defines.add("RS_RR_PROB", std::to_string(mRSRRProb));
     defines.add("RS_RANDOM_WI", mRandomTrainDir ? "1" : "0");
+    defines.add("DIFFUSE_CACHE", mDiffuseBaked ? (mDiffuseCacheTrainNetwork ? "2" : "1") : "0");
     // Setup ray flags.
     RayFlags rayFlags = RayFlags::None;
     if (mForceCullMode && mCullMode == RasterizerState::CullMode::Front)

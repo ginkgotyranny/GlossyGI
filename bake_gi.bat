@@ -1,0 +1,93 @@
+@echo off
+setlocal enabledelayedexpansion
+
+rem ============================================================================
+rem Offline bake of NeuralRadiosity's diffuse GI table (run.bat ... --diffuse-gi baked).
+rem
+rem Usage:
+rem   bake_gi.bat <scene> [anim]       e.g. bake_gi.bat bathroom
+rem   Options: --device/-d d3d12|vulkan   backend (default vulkan)
+rem            --resolution N             finest cells along the scene's longest axis (default 512, at most 1022)
+rem            --samples N                bake length: samples per finest cell in the last pass (default 8000)
+rem            --time T                   scene time in seconds the scene is baked at (default 0)
+rem
+rem The table is written next to the scene file (<scene file>.dgi) and read from there by
+rem every later run with --diffuse-gi baked. Bake again after changing geometry or lights.
+rem The scene is baked as it is at one time; only the camera may move afterwards.
+rem Set NCR_BUILD_DIR=build\windows-vs2022-vk to use the other build tree.
+rem ============================================================================
+
+set "ROOT=%~dp0"
+if not defined NCR_BUILD_DIR set "NCR_BUILD_DIR=build\windows-vs2022"
+set "BIN=%ROOT%%NCR_BUILD_DIR%\bin\Release\Mogwai.exe"
+if not exist "%BIN%" (
+    echo Error: Mogwai.exe not found at %BIN%
+    exit /b 1
+)
+
+set "SCENE_NAME="
+set "VARIANT="
+set "DEVICE=vulkan"
+set "RESOLUTION="
+set "SAMPLES="
+set "NCR_GI_TIME="
+set "NCR_GI_PROPS="
+
+:argloop
+if "%~1"=="" goto argsdone
+set "A=%~1"
+if /i "%A%"=="-d"           ( set "DEVICE=%~2" & shift & shift & goto argloop )
+if /i "%A%"=="--device"     ( set "DEVICE=%~2" & shift & shift & goto argloop )
+if /i "%A%"=="--resolution" ( set "RESOLUTION=%~2" & shift & shift & goto argloop )
+if /i "%A%"=="--samples"    ( set "SAMPLES=%~2" & shift & shift & goto argloop )
+if /i "%A%"=="--time"       ( set "NCR_GI_TIME=%~2" & shift & shift & goto argloop )
+if /i "%A%"=="anim"         ( set "VARIANT=anim" & shift & goto argloop )
+if /i "%A%"=="animation"    ( set "VARIANT=anim" & shift & goto argloop )
+if /i "%A%"=="static"       ( set "VARIANT=" & shift & goto argloop )
+if /i "%A%"=="v4"           ( set "VARIANT=" & shift & goto argloop )
+if not defined SCENE_NAME   ( set "SCENE_NAME=%A%" & shift & goto argloop )
+echo Unknown argument: %A%
+exit /b 1
+:argsdone
+
+if not defined SCENE_NAME (
+    echo Usage: bake_gi.bat ^<scene^> [anim] [-d d3d12^|vulkan] [--resolution N] [--samples N] [--time T]
+    exit /b 1
+)
+
+set "SCENE_BASE=%ROOT%media\scenes\%SCENE_NAME%"
+set "SCENE_FILE="
+if not "%VARIANT%"=="anim" if exist "%SCENE_BASE%\scene-v4.pyscene" set "SCENE_FILE=%SCENE_BASE%\scene-v4.pyscene"
+if not defined SCENE_FILE if exist "%SCENE_BASE%\scene-animation.pyscene" set "SCENE_FILE=%SCENE_BASE%\scene-animation.pyscene"
+if not defined SCENE_FILE (
+    echo Error: no pyscene found in %SCENE_BASE%
+    exit /b 1
+)
+
+set "PROPS="
+if defined RESOLUTION set "PROPS='diffuseCacheResolution': %RESOLUTION%"
+if defined SAMPLES (
+    if defined PROPS set "PROPS=!PROPS!, "
+    set "PROPS=!PROPS!'diffuseCacheSamplesPerCell': %SAMPLES%"
+)
+if defined PROPS set "NCR_GI_PROPS={!PROPS!}"
+set "NCR_GI_SCENE=%SCENE_FILE%"
+
+echo ============================================
+echo  Bake   : diffuse GI table
+echo  Scene  : %SCENE_FILE%
+echo  Table  : %SCENE_FILE%.dgi
+echo  Device : %DEVICE%
+if defined NCR_GI_PROPS echo  Options: !NCR_GI_PROPS!
+if defined NCR_GI_TIME echo  Time   : !NCR_GI_TIME! s
+echo ============================================
+
+pushd "%ROOT%"
+"%BIN%" --headless --device-type %DEVICE% --script "%ROOT%scripts\bake_diffuse_gi.py"
+set "RESULT=%ERRORLEVEL%"
+popd
+if not exist "%SCENE_FILE%.dgi" (
+    echo Error: the bake wrote no table.
+    exit /b 1
+)
+exit /b %RESULT%

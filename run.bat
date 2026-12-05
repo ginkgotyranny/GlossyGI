@@ -16,6 +16,14 @@ rem            --mirror-albedo on|off   NeuralRadiosity's Mirror Albedo (ncr onl
 rem            --train-schedule on|off  NeuralRadiosity's online training schedule: learning rate and
 rem                                     EMA decay follow the heat (ncr only, default on; off keeps
 rem                                     the hot values)
+rem            --diffuse-gi nn|baked    NeuralRadiosity's diffuse GI (ncr only, default nn): baked reads a
+rem                                     world-space table instead of the diffuse network. Static scenes
+rem                                     only. The table is baked offline, once: bake_gi.bat <scene> [anim]
+rem                                     writes <scene file>.dgi next to the scene file
+rem            --rhs-glossy-bounces N   NeuralRadiosity's rhsGlossyBounces (ncr only, default 0): glossy
+rem                                     surfaces a training path passes before it ends. With --diffuse-gi
+rem                                     baked, 2 gives the glossy pixels back what the table cannot answer
+rem                                     at glossy hits, for more training rays
 rem   Interactive mode asks for them after the scene variant.
 rem   Set NCR_RUN_DRYRUN=1 to print the command without launching.
 rem   Set NCR_BUILD_DIR=build\windows-vs2022-vk to launch a different build tree.
@@ -43,12 +51,16 @@ set "SCENE_INTERACTIVE="
 set "CAMERA_ANIM="
 set "MIRROR_ALBEDO="
 set "TRAIN_SCHEDULE="
+set "DIFFUSE_GI="
+set "RHS_GLOSSY_BOUNCES="
 rem Options for Mogwai's scripts (scripts\run_launch.py, scripts\NeuralRadiosity.py) come from this
 rem launcher only: values left in the calling shell must not leak in.
 set "NCR_GRAPH_SCRIPT="
 set "NCR_CAMERA_ANIMATED="
 set "NCR_MIRROR_ALBEDO="
 set "NCR_TRAIN_SCHEDULE="
+set "NCR_DIFFUSE_GI="
+set "NCR_RHS_GLOSSY_BOUNCES="
 
 rem ---------------------------------------------------------------------------
 rem Script registry (alphabetical, same set as run.sh).
@@ -85,6 +97,8 @@ if /i "%A%"=="--gpu"      ( set "DEVICE_ARGS=!DEVICE_ARGS! --gpu=%~2" & shift & 
 if /i "%A%"=="--camera-anim"   ( set "CAMERA_ANIM=%~2" & shift & shift & goto argloop )
 if /i "%A%"=="--mirror-albedo" ( set "MIRROR_ALBEDO=%~2" & shift & shift & goto argloop )
 if /i "%A%"=="--train-schedule" ( set "TRAIN_SCHEDULE=%~2" & shift & shift & goto argloop )
+if /i "%A%"=="--diffuse-gi" ( set "DIFFUSE_GI=%~2" & shift & shift & goto argloop )
+if /i "%A%"=="--rhs-glossy-bounces" ( set "RHS_GLOSSY_BOUNCES=%~2" & shift & shift & goto argloop )
 if not defined SCRIPT_KEY ( set "SCRIPT_KEY=%A%" & shift & goto argloop )
 if not defined SCENE_NAME ( set "SCENE_NAME=%A%" & shift & goto argloop )
 echo Unknown argument: %A%
@@ -248,6 +262,18 @@ if defined TRAIN_SCHEDULE if /i not "!SCRIPT_KEY!"=="ncr" (
     echo Note: --train-schedule belongs to the ncr script; ignored for !SCRIPT_KEY!
     set "TRAIN_SCHEDULE="
 )
+if defined DIFFUSE_GI if /i not "!DIFFUSE_GI!"=="nn" if /i not "!DIFFUSE_GI!"=="baked" (
+    echo Error: --diffuse-gi takes nn or baked, not !DIFFUSE_GI!
+    exit /b 1
+)
+if defined DIFFUSE_GI if /i not "!SCRIPT_KEY!"=="ncr" (
+    echo Note: --diffuse-gi belongs to the ncr script; ignored for !SCRIPT_KEY!
+    set "DIFFUSE_GI="
+)
+if defined RHS_GLOSSY_BOUNCES if /i not "!SCRIPT_KEY!"=="ncr" (
+    echo Note: --rhs-glossy-bounces belongs to the ncr script; ignored for !SCRIPT_KEY!
+    set "RHS_GLOSSY_BOUNCES="
+)
 
 set "SCENE_BASE=%SCENE_ROOT%\%SCENE_NAME%"
 set "SCENE_FILE="
@@ -272,6 +298,13 @@ echo  File   : %SCENE_FILE%
 if defined CAMERA_ANIM echo  Camera : animation !CAMERA_ANIM!
 if defined MIRROR_ALBEDO echo  Mirror : albedo !MIRROR_ALBEDO!
 if defined TRAIN_SCHEDULE echo  Train  : schedule !TRAIN_SCHEDULE!
+if defined DIFFUSE_GI echo  Diffuse: !DIFFUSE_GI!
+if defined RHS_GLOSSY_BOUNCES echo  RHS    : !RHS_GLOSSY_BOUNCES! glossy bounces
+if /i "!DIFFUSE_GI!"=="baked" if not exist "%SCENE_FILE%.dgi" (
+    echo Error: no diffuse GI table for this scene: %SCENE_FILE%.dgi
+    echo Bake it first: bake_gi.bat %SCENE_NAME% !SCENE_SUFFIX!
+    exit /b 1
+)
 echo  Window : %WIDTH%x%HEIGHT%
 echo  Binary : %BIN%
 if defined DEVICE_ARGS echo  Device :%DEVICE_ARGS%
@@ -291,12 +324,17 @@ if /i "!MIRROR_ALBEDO!"=="on" set "NCR_MIRROR_ALBEDO=1"
 if /i "!MIRROR_ALBEDO!"=="off" set "NCR_MIRROR_ALBEDO=0"
 if /i "!TRAIN_SCHEDULE!"=="on" set "NCR_TRAIN_SCHEDULE=1"
 if /i "!TRAIN_SCHEDULE!"=="off" set "NCR_TRAIN_SCHEDULE=0"
+if /i "!DIFFUSE_GI!"=="nn" set "NCR_DIFFUSE_GI=nn"
+if /i "!DIFFUSE_GI!"=="baked" set "NCR_DIFFUSE_GI=baked"
+if defined RHS_GLOSSY_BOUNCES set "NCR_RHS_GLOSSY_BOUNCES=!RHS_GLOSSY_BOUNCES!"
 
 if defined NCR_RUN_DRYRUN (
     if defined NCR_GRAPH_SCRIPT echo [dryrun] set NCR_GRAPH_SCRIPT=!NCR_GRAPH_SCRIPT!
     if defined NCR_CAMERA_ANIMATED echo [dryrun] set NCR_CAMERA_ANIMATED=!NCR_CAMERA_ANIMATED!
     if defined NCR_MIRROR_ALBEDO echo [dryrun] set NCR_MIRROR_ALBEDO=!NCR_MIRROR_ALBEDO!
     if defined NCR_TRAIN_SCHEDULE echo [dryrun] set NCR_TRAIN_SCHEDULE=!NCR_TRAIN_SCHEDULE!
+    if defined NCR_DIFFUSE_GI echo [dryrun] set NCR_DIFFUSE_GI=!NCR_DIFFUSE_GI!
+    if defined NCR_RHS_GLOSSY_BOUNCES echo [dryrun] set NCR_RHS_GLOSSY_BOUNCES=!NCR_RHS_GLOSSY_BOUNCES!
     echo [dryrun] "%BIN%"%DEVICE_ARGS%!LAUNCH_ARGS! --width %WIDTH% --height %HEIGHT% --script "!LAUNCH_SCRIPT!" --scene "%SCENE_FILE%"
     exit /b 0
 )

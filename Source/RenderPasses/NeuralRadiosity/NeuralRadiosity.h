@@ -34,6 +34,7 @@
 #include "Utils/Algorithm/PrefixSum.h"
 #include "Model/Model.h"
 #include "NCRConfig.h"
+#include "DiffuseCache.h"
 
 #include <filesystem>
 #include <memory>
@@ -680,6 +681,60 @@ private:
     /// RandomSmooth gives a training sample a random direction instead of the direction the path
     /// arrived with. Off: every sample is shaded from the side it was reached from (`randomTrainDir`).
     bool mRandomTrainDir = true;
+
+    /// Diffuse GI without the diffuse network (`diffuseGI` = "baked", for static scenes): rough pixels
+    /// and the end of every RHS path read a world-space table baked offline (DiffuseCache.h). The
+    /// diffuse network then gets no rows: it is neither evaluated nor trained, and the primary hash
+    /// grid learns from the specular samples alone. The specular path is unchanged.
+    bool mDiffuseBaked = false;
+    /// Diagnostic (`diffuseCacheTrainNetwork`): the diffuse network, unused for shading, still trains on
+    /// its samples, so the primary hash grid gets the gradients of both networks as without the table.
+    bool mDiffuseCacheTrainNetwork = false;
+    /// The table's file; empty = next to the scene file, "<scene file>.dgi" (`diffuseCachePath`).
+    std::string mDiffuseCachePath;
+    /// The table is baked offline (bake_gi.bat) and only read at run time: a missing file is an
+    /// error unless `diffuseCacheBakeIfMissing` is set. `diffuseCacheRebake` bakes even when the
+    /// file exists; it is what the offline bake passes.
+    bool mDiffuseCacheRebake = false;
+    bool mDiffuseCacheBakeIfMissing = false;
+    /// Finest cells along the longest axis of the scene's bounds (`diffuseCacheResolution`).
+    uint32_t mDiffuseCacheResolution = 512;
+    uint32_t mDiffuseCacheLevels = DiffuseCache::kMaxLevels;
+    /// Bake length: the last pass runs until the finest cells hold this many samples on average
+    /// (`diffuseCacheSamplesPerCell`), each pass before it half as long. `diffuseCacheIterations`
+    /// (0 = off) fixes the total number of iterations instead; one iteration is `diffuseCacheLines` walks.
+    uint32_t mDiffuseCacheSamplesPerCell = 8000;
+    uint32_t mDiffuseCacheIterations = 0;
+    /// Final-gather passes after the path-traced one (`diffuseCacheGatherPasses`); 0 = path tracing only.
+    uint32_t mDiffuseCacheGatherPasses = 2;
+    uint32_t mDiffuseCacheLines = 1u << 17;
+    /// Sample weight a face needs to be stored (`diffuseCacheMinWeight`), and how strictly a face's
+    /// difference from the coarser level must stand out of its noise to be kept
+    /// (`diffuseCacheDenoise`, 0 = off; DiffuseCache::finishBake).
+    float mDiffuseCacheMinWeight = 8.f;
+    float mDiffuseCacheDenoise = 3.f;
+    /// A bake sample's own surface answers with its diffuse lobes only, where it has any
+    /// (`diffuseCacheDiffuseLobes`; BakeDiffuse.cs.slang). Made no difference in bathroom.
+    bool mDiffuseCacheDiffuseLobes = false;
+    /// Where the bake's samples are (`diffuseCacheSampling`): "walk" = on random walks from the
+    /// viewpoints, i.e. where the pipeline asks the table; "lines" = on random lines through the
+    /// whole scene, every surface by area (BakeDiffuse.cs.slang says why that is worse).
+    bool mDiffuseCacheWalk = true;
+    /// Start points of the walks (`diffuseCacheViewpoints`, "x y z; x y z; ..."): empty = the
+    /// camera's position when the bake runs. The offline bake passes points along a camera path.
+    std::vector<float3> mDiffuseCacheViewpoints;
+    /// Start points the bake spreads from the viewpoints over the space they see into
+    /// (`diffuseCacheSeeds`, 0 = start at the viewpoints only).
+    uint32_t mDiffuseCacheSeeds = 16384;
+    /// Clamp of one bake sample (in units of the table's values); 0 = none.
+    float mDiffuseCacheMaxValue = 0.f;
+    DiffuseCache mDiffuseCache;
+    bool mDiffuseCacheMotionWarned = false;
+    /// Loads the table, or bakes and saves it, once per scene.
+    void prepareDiffuseCache(RenderContext* pRenderContext, const RenderData& renderData);
+    void bakeDiffuseCache(RenderContext* pRenderContext, const RenderData& renderData, const std::filesystem::path& path);
+    /// Binds the table to the `diffuseCache` member of a pass's parameter block.
+    void bindDiffuseCache(const ShaderVar& block) const;
     /// Enable spatiotemporal cluster reuse on the render path. When off, the render
     /// path falls back to the original per-frame group-wide K-Means cone trace.
     bool mEnableRenderSpecTemporalReuse = NCR_ENABLE_CLUSTER_REUSE != 0;

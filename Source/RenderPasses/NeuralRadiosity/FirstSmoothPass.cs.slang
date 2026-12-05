@@ -49,6 +49,14 @@ RWStructuredBuffer<uint> specIndex;
 #define SPECULAR_ROUGHNESS_THRESHOLD NCR_SPECULAR_ROUGHNESS_THRESHOLD
 #endif
 
+// 1: rough pixels take their radiance from the baked diffuse GI table and get no network row.
+#ifndef DIFFUSE_CACHE
+#define DIFFUSE_CACHE 0
+#endif
+#if DIFFUSE_CACHE
+import DiffuseCache;
+#endif
+
 struct FirstSmoothPass
 {
     static const bool kUseAlphaTest = USE_ALPHA_TEST;
@@ -62,6 +70,11 @@ struct FirstSmoothPass
 
     uint2 frameDim = {};
     uint frameCount = 0;
+#if DIFFUSE_CACHE
+    // A member of this block, as the emissive sampler is in SampleRHS: a parameter block of its own
+    // left the pass without output on Vulkan in one scene (kitchen).
+    DiffuseCache diffuseCache;
+#endif
 
     void generatePath(const uint2 pixel, out PathState path)
     {
@@ -112,6 +125,15 @@ struct FirstSmoothPass
         // Initialize path state.
         PathState path = {};
         generatePath(pixel, path);
+#if DIFFUSE_CACHE
+        // What a rough pixel looks up in the baked table: where, facing which way, times which reflectance.
+        // The lookup itself runs after the loop. Inside it, in a scene with two material types
+        // (kitchen), the pass wrote nothing at all on Vulkan (NVIDIA 5070 Ti; D3D12 was fine).
+        bool baked = false;
+        float3 bakedPos = float3(0.f);
+        float3 bakedNormal = float3(0.f);
+        float3 bakedReflectance = float3(0.f);
+#endif
 
         for (int i = 0; i < kMaxRecursionDepth; i++)
         {
@@ -177,6 +199,15 @@ struct FirstSmoothPass
                     bsdfProperties.specularReflectionAlbedo : bsdfProperties.diffuseReflectionAlbedo;
 
                 color = path.thp;
+#if DIFFUSE_CACHE
+                if (roughness > kSpecularRoughnessThreshold)
+                {
+                    baked = true;
+                    bakedPos = sd.posW;
+                    bakedNormal = diffuseCacheNormal(sd);
+                    bakedReflectance = diffuseCacheReflectance(bsdfProperties, sd);
+                }
+#endif
                 break;
             }
 
@@ -198,6 +229,14 @@ struct FirstSmoothPass
 
         // Active mask
         uint diffAct = (path.isActive() && (roughness > kSpecularRoughnessThreshold)) ? 1 : 0;
+#if DIFFUSE_CACHE
+        // A rough pixel takes its radiance from the table and gets no network row.
+        if (baked)
+        {
+            color *= bakedReflectance * diffuseCache.eval(bakedPos, bakedNormal);
+            diffAct = 0;
+        }
+#endif
         uint specAct = (path.isActive() && (roughness <= kSpecularRoughnessThreshold)) ? 1 : 0;
 
         // Write outputs

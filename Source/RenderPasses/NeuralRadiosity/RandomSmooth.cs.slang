@@ -56,6 +56,13 @@ RWStructuredBuffer<uint> specSrc;
 #define RS_RR_PROB NCR_RS_RR_PROB
 #endif
 
+// 1: diffuse GI comes from a baked table, so there is no diffuse network to train.
+// 2: a diagnostic: the table shades, but the diffuse network keeps training (on the table's targets),
+//    so the primary hash grid it shares with the specular network gets the gradients it used to get.
+#ifndef DIFFUSE_CACHE
+#define DIFFUSE_CACHE 0
+#endif
+
 
 struct RandomSmooth
 {
@@ -242,6 +249,9 @@ struct RandomSmooth
         // glossy RHS hits. Specular network still trains on glossy only.
         uint diffAct = (path.isActive() && (diffTrainOnGlossy != 0 || roughness > kSpecularRoughnessThreshold)) ? 1 : 0;
         uint specAct = (path.isActive() && (roughness <= kSpecularRoughnessThreshold)) ? 1 : 0;
+#if DIFFUSE_CACHE == 1
+        diffAct = 0;
+#endif
 
         // Write outputs
         allColor[idx] = float4(color, 0.f);
