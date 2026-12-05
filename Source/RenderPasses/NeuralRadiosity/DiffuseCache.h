@@ -27,6 +27,9 @@ public:
     static constexpr uint32_t kSumWordsPerFace = 10;
     static constexpr uint32_t kSumWordsPerSlot = 6 * kSumWordsPerFace;
     static constexpr double kSumUnit = 1.0 / 65536.0;
+    /// A key of the sum table: the cell, and whether a rough surface has put a sample into it.
+    static constexpr uint32_t kSumCellMask = 0x3fffffffu;
+    static constexpr uint32_t kSumRoughCell = 0x40000000u;
 
     struct Info
     {
@@ -52,14 +55,15 @@ public:
         std::array<uint32_t, kMaxLevels> faces = {};
     };
 
-    /// Starts a bake pass over the given bounds. The cell edge is raised where the grid would
-    /// otherwise exceed kMaxCellsPerAxis cells. The table of the pass before stays usable on the
+    /// Starts a bake pass over the given bounds. The cell edge is raised where the bounds would
+    /// otherwise span more than kMaxCellsPerAxis cells. The table of the pass before stays usable on the
     /// GPU for as long as something holds its buffers.
     void beginBake(const Falcor::AABB& bounds, float cellSize, uint32_t levelCount);
     /// Takes over the sums of one bake pass: `slotCount` keys and kSumWordsPerSlot words per slot.
-    void setSums(const uint32_t* pKeys, const uint32_t* pSums, uint32_t slotCount, uint64_t sampleCount);
+    /// `glossyWeight` is what the pass let a sample on a glossy surface weigh (a rough one weighs 1).
+    void setSums(const uint32_t* pKeys, const uint32_t* pSums, uint32_t slotCount, uint64_t sampleCount, float glossyWeight);
     /** Builds the table from the sums set.
-        \param[in] minWeight A face needs this much sample weight (a sample that faces the axis counts 1) to be stored.
+        \param[in] minWeight A face needs this many samples (one that faces the axis counts 1) to be stored.
         \param[in] denoise How strictly a face's difference from the coarser level must stand out of the noise of its
             mean to be kept: the difference is scaled by 1 - denoise * variance / difference^2 (0 = keep every mean as it is).
     */
@@ -95,6 +99,9 @@ private:
     {
         double sum[6][3] = {};
         double weight[6] = {};
+        /// The samples the weight stands for: the weight itself where a rough surface is in the cell,
+        /// the weight over the glossy samples' weight where there is none.
+        double count[6] = {};
         /// Weighted sum of the squared mean channel, for the variance of a face's samples.
         double square[6] = {};
     };

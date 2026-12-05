@@ -44,10 +44,11 @@ import RayTraceHelper;
 import DiffuseCache;
 
 /// Per slot the key of a finest-level cell (z << 20 | y << 10 | x), or DiffuseCache::kEmpty.
+/// Bit 30 is set once a rough surface has put a sample into the cell (BakeDiffuse::kRoughCell).
 RWStructuredBuffer<uint> bakeKeys;
 /// Per slot and face (+x, -x, +y, -y, +z, -z) five 64-bit sums, low word first, in units of
 /// 1 / kFixedPoint: the weighted value's R, G, B, the weight, and the weighted square of the
-/// value's mean channel (for the noise of the mean).
+/// value's mean channel (for the noise of the mean). A sample's weight: accumulate().
 RWStructuredBuffer<uint> bakeSums;
 /// 64-bit counters: [0] samples added, [2] samples lost because the table was full, [4] cells found.
 RWStructuredBuffer<uint> bakeStats;
@@ -127,6 +128,9 @@ struct BakeDiffuse
     static const float kMaxSampleValue = 60000.f;
     static const float kMaxSquaredValue = 250.f;
     static const uint kMaxInsertProbes = 64;
+    /// A slot's key in bakeKeys: the cell, and whether a rough surface has put a sample into it.
+    static const uint kCellMask = 0x3fffffffu;
+    static const uint kRoughCell = 0x40000000u;
     /// Sum words per face, and per slot.
     static const uint kFaceWords = 10;
     /// Final gather: glossy surfaces a path may pass before one of them has to stand in for a rough one.
@@ -146,6 +150,8 @@ struct BakeDiffuse
     float sphereRadius;
     /// Upper bound of one sample's value; 0 = none.
     float maxValue = 0.f;
+    /// What a sample on a glossy surface weighs; one on a rough surface weighs 1 (accumulate()).
+    float glossyWeight = 1.f;
 
     bool useNEE = false;
     bool useEmissiveLights = false;
@@ -318,8 +324,22 @@ struct BakeDiffuse
         return L / reflectance;
     }
 
-    /// Adds one sample to its cell. Returns false when the table has no room for a new cell.
-    bool accumulate(const float3 posW, const float3 normal, const float3 value, const float weight, inout uint newCells)
+    /** Adds one sample to its cell. Returns false when the table has no room for a new cell.
+
+        A cell holds one value per face, but the surfaces in it can be of two kinds: rough ones,
+        whose pixels the table shades, and glossy ones, which only the end of a training path asks.
+        Their values are not alike (a glossy surface's holds what it mirrors), and where the two
+        share cells the rough surface got the mixture: the bath mats on bathroom2's polished floor
+        came out blotchy and 13% too dark. So a glossy sample weighs `glossyWeight` only. Where both
+        kinds meet, the rough surface decides the value; where a glossy surface is alone, its mean
+        is what any other weight gives. The cell's key gets kRoughCell once a rough sample is in it:
+        from that the host knows how many samples a cell's weight stands for.
+
+        \param[in] rough The surface is one the pipeline shades from the table (roughness above the threshold).
+        \param[in] u Uniform random number. The fixed-point forms are rounded at random: rounding to
+            the nearest would bias the sums of samples with small weights.
+    */
+    bool accumulate(const float3 posW, const float3 normal, const float3 value, const float weight, const bool rough, const float u, inout uint newCells)
     {
         const int3 cell = clamp(int3(floor((posW - gridOrigin) * invCellSize)), 0, 1023);
         const uint key = (uint(cell.z) << 20) | (uint(cell.y) << 10) | uint(cell.x);
@@ -329,9 +349,10 @@ struct BakeDiffuse
         {
             uint before;
             InterlockedCompareExchange(bakeKeys[slot], DiffuseCache::kEmpty, key, before);
-            if (before == DiffuseCache::kEmpty || before == key)
+            if (before == DiffuseCache::kEmpty || (before & kCellMask) == key)
             {
                 if (before == DiffuseCache::kEmpty) newCells++;
+                if (rough && (before == DiffuseCache::kEmpty || (before & kRoughCell) == 0u)) InterlockedOr(bakeKeys[slot], kRoughCell);
                 found = true;
                 break;
             }
@@ -342,17 +363,18 @@ struct BakeDiffuse
         const float3 clamped = min(value, float3(kMaxSampleValue));
         const float mean = min((clamped.x + clamped.y + clamped.z) / 3.f, kMaxSquaredValue);
         const float3 faceWeights = diffuseCacheFaceWeights(normal) * weight;
+        const float kind = rough ? 1.f : glossyWeight;
         for (uint a = 0; a < 3; a++)
         {
-            const float w = faceWeights[a];
-            if (w < 1e-3f) continue;
+            if (faceWeights[a] < 1e-3f) continue;
+            const float w = faceWeights[a] * kind * kFixedPoint;
             const uint base = (slot * 6 + a * 2 + (normal[a] < 0.f ? 1u : 0u)) * kFaceWords;
-            const float3 v = clamped * (w * kFixedPoint) + 0.5f;
+            const float3 v = clamped * w + u;
             add64(bakeSums, base + 0, uint(v.x));
             add64(bakeSums, base + 2, uint(v.y));
             add64(bakeSums, base + 4, uint(v.z));
-            add64(bakeSums, base + 6, uint(w * kFixedPoint + 0.5f));
-            add64(bakeSums, base + 8, uint(mean * mean * (w * kFixedPoint) + 0.5f));
+            add64(bakeSums, base + 6, uint(w + u));
+            add64(bakeSums, base + 8, uint(mean * mean * w + u));
         }
         return true;
     }
@@ -407,7 +429,8 @@ struct BakeDiffuse
                 if (maxValue > 0.f) value = min(value, float3(maxValue));
                 if (!any(isnan(value) | isinf(value)))
                 {
-                    if (accumulate(sd.posW, diffuseCacheNormal(sd), max(value, float3(0.f)), 1.f, newCells)) added++;
+                    const bool rough = bsdfProperties.roughness > kSpecularRoughnessThreshold;
+                    if (accumulate(sd.posW, diffuseCacheNormal(sd), max(value, float3(0.f)), 1.f, rough, sampleNext1D(sg), newCells)) added++;
                     else lost++;
                 }
             }
@@ -466,7 +489,8 @@ struct BakeDiffuse
                 if (maxValue > 0.f) value = min(value, float3(maxValue));
                 if (!any(isnan(value) | isinf(value)))
                 {
-                    if (accumulate(sd.posW, diffuseCacheNormal(sd), max(value, float3(0.f)), weight, newCells)) added++;
+                    const bool rough = bsdfProperties.roughness > kSpecularRoughnessThreshold;
+                    if (accumulate(sd.posW, diffuseCacheNormal(sd), max(value, float3(0.f)), weight, rough, sampleNext1D(sg), newCells)) added++;
                     else lost++;
                 }
             }

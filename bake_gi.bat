@@ -7,9 +7,12 @@ rem
 rem Usage:
 rem   bake_gi.bat <scene> [anim]       e.g. bake_gi.bat bathroom
 rem   Options: --device/-d d3d12|vulkan   backend (default vulkan)
-rem            --resolution N             finest cells along the scene's longest axis (default 512, at most 1022)
+rem            --resolution N             finest cells along the scene's longest axis (default 1024, the most there is)
 rem            --samples N                bake length: samples per finest cell in the last pass (default 8000)
 rem            --time T                   scene time in seconds the scene is baked at (default 0)
+rem            --max-value N              upper bound of one sample's value (default none). For a scene whose table
+rem                                       shows bright dots: single samples far above anything lit directly. The
+rem                                       bound must lie above the scene's brightest lit surface, or that gets darker.
 rem
 rem The table is written next to the scene file (<scene file>.dgi) and read from there by
 rem every later run with --diffuse-gi baked. Bake again after changing geometry or lights.
@@ -30,6 +33,7 @@ set "VARIANT="
 set "DEVICE=vulkan"
 set "RESOLUTION="
 set "SAMPLES="
+set "MAXVALUE="
 set "NCR_GI_TIME="
 set "NCR_GI_PROPS="
 
@@ -41,6 +45,7 @@ if /i "%A%"=="--device"     ( set "DEVICE=%~2" & shift & shift & goto argloop )
 if /i "%A%"=="--resolution" ( set "RESOLUTION=%~2" & shift & shift & goto argloop )
 if /i "%A%"=="--samples"    ( set "SAMPLES=%~2" & shift & shift & goto argloop )
 if /i "%A%"=="--time"       ( set "NCR_GI_TIME=%~2" & shift & shift & goto argloop )
+if /i "%A%"=="--max-value"  ( set "MAXVALUE=%~2" & shift & shift & goto argloop )
 if /i "%A%"=="anim"         ( set "VARIANT=anim" & shift & goto argloop )
 if /i "%A%"=="animation"    ( set "VARIANT=anim" & shift & goto argloop )
 if /i "%A%"=="static"       ( set "VARIANT=" & shift & goto argloop )
@@ -51,7 +56,7 @@ exit /b 1
 :argsdone
 
 if not defined SCENE_NAME (
-    echo Usage: bake_gi.bat ^<scene^> [anim] [-d d3d12^|vulkan] [--resolution N] [--samples N] [--time T]
+    echo Usage: bake_gi.bat ^<scene^> [anim] [-d d3d12^|vulkan] [--resolution N] [--samples N] [--time T] [--max-value N]
     exit /b 1
 )
 
@@ -69,6 +74,10 @@ if defined RESOLUTION set "PROPS='diffuseCacheResolution': %RESOLUTION%"
 if defined SAMPLES (
     if defined PROPS set "PROPS=!PROPS!, "
     set "PROPS=!PROPS!'diffuseCacheSamplesPerCell': %SAMPLES%"
+)
+if defined MAXVALUE (
+    if defined PROPS set "PROPS=!PROPS!, "
+    set "PROPS=!PROPS!'diffuseCacheMaxValue': %MAXVALUE%"
 )
 if defined PROPS set "NCR_GI_PROPS={!PROPS!}"
 set "NCR_GI_SCENE=%SCENE_FILE%"

@@ -160,12 +160,25 @@ namespace
     const char kDiffuseCacheLines[] = "diffuseCacheLines";
     const char kDiffuseCacheMinWeight[] = "diffuseCacheMinWeight";
     const char kDiffuseCacheDenoise[] = "diffuseCacheDenoise";
+    const char kDiffuseCacheGlossyWeight[] = "diffuseCacheGlossyWeight";
     const char kDiffuseCacheDiffuseLobes[] = "diffuseCacheDiffuseLobes";
     const char kDiffuseCacheSampling[] = "diffuseCacheSampling";
     const char kDiffuseCacheViewpoints[] = "diffuseCacheViewpoints";
     const char kDiffuseCacheSeeds[] = "diffuseCacheSeeds";
     const char kDiffuseCacheBakeIfMissing[] = "diffuseCacheBakeIfMissing";
     const char kDiffuseCacheMaxValue[] = "diffuseCacheMaxValue";
+
+    /// A warning about the diffuse GI table. Mogwai's default verbosity shows infos but not warnings
+    /// (Logger::Level orders them that way), and these the user has to see: they also go to stdout.
+    void warnDiffuseCache(const std::string& message)
+    {
+        logWarning(message);
+        if (Logger::getVerbosity() < Logger::Level::Warning)
+        {
+            fmt::print("Warning: {}\n", message);
+            std::fflush(stdout);
+        }
+    }
     const char kRhsGlossyBounces[] = "rhsGlossyBounces";
     const char kEnableTrainSchedule[] = "enableTrainSchedule";
     const char kTrainLrHot[] = "trainLrHot";
@@ -403,6 +416,8 @@ NeuralRadiosity::NeuralRadiosity(ref<Device> pDevice, const Properties& props) :
             mDiffuseCacheMinWeight = value;
         else if (key == kDiffuseCacheDenoise)
             mDiffuseCacheDenoise = value;
+        else if (key == kDiffuseCacheGlossyWeight)
+            mDiffuseCacheGlossyWeight = value;
         else if (key == kDiffuseCacheDiffuseLobes)
             mDiffuseCacheDiffuseLobes = value;
         else if (key == kDiffuseCacheSampling)
@@ -715,6 +730,7 @@ Properties NeuralRadiosity::getProperties() const
     props[kDiffuseCacheLines] = mDiffuseCacheLines;
     props[kDiffuseCacheMinWeight] = mDiffuseCacheMinWeight;
     props[kDiffuseCacheDenoise] = mDiffuseCacheDenoise;
+    props[kDiffuseCacheGlossyWeight] = mDiffuseCacheGlossyWeight;
     props[kDiffuseCacheDiffuseLobes] = mDiffuseCacheDiffuseLobes;
     props[kDiffuseCacheSampling] = mDiffuseCacheWalk ? "walk" : "lines";
     props[kDiffuseCacheSeeds] = mDiffuseCacheSeeds;
@@ -1308,7 +1324,7 @@ void NeuralRadiosity::onSceneUpdates(RenderContext* pRenderContext, IScene::Upda
         (mClusterGeometryMoved || is_set(sceneUpdates, F::LightsMoved) || is_set(sceneUpdates, F::LightIntensityChanged) ||
          is_set(sceneUpdates, F::EnvMapChanged) || is_set(sceneUpdates, F::EnvMapPropertiesChanged)))
     {
-        logWarning("NeuralRadiosity: geometry or lights changed, but diffuse GI comes from a table baked for the scene as it was loaded.");
+        warnDiffuseCache("NeuralRadiosity: geometry or lights changed, but diffuse GI comes from a table baked for the scene as it was at one time.");
         mDiffuseCacheMotionWarned = true;
     }
 
@@ -3025,7 +3041,7 @@ void NeuralRadiosity::prepareDiffuseCache(RenderContext* pRenderContext, const R
     }
 
     if (std::getenv("NCR_BAKE_DIR"))
-        logWarning("NeuralRadiosity: NCR_BAKE_DIR is set, but the OpenHarmony runtime has no diffuse GI table; bake phone scenes with diffuseGI = 'nn'.");
+        warnDiffuseCache("NeuralRadiosity: NCR_BAKE_DIR is set, but the OpenHarmony runtime has no diffuse GI table; bake phone scenes with diffuseGI = 'nn'.");
 
     // The table is baked offline (bake_gi.bat, which sets diffuseCacheRebake) and only read here.
     std::string error = "rebake requested";
@@ -3045,7 +3061,7 @@ void NeuralRadiosity::prepareDiffuseCache(RenderContext* pRenderContext, const R
         const float tolerance = 1e-3f * length(bounds.extent());
         const auto& info = mDiffuseCache.info();
         if (length(info.boundsMin - bounds.minPoint) > tolerance || length(info.boundsMax - bounds.maxPoint) > tolerance)
-            logWarning("NeuralRadiosity: the diffuse GI table '{}' was baked for other scene bounds; bake it again (bake_gi.bat).", path.string());
+            warnDiffuseCache(fmt::format("NeuralRadiosity: the diffuse GI table '{}' was baked for other scene bounds; bake it again (bake_gi.bat).", path.string()));
     }
     mDiffuseCache.upload(mpDevice);
     logInfo("NeuralRadiosity: diffuse GI table '{}': {}", path.string(), mDiffuseCache.describe());
@@ -3060,7 +3076,7 @@ void NeuralRadiosity::bakeDiffuseCache(RenderContext* pRenderContext, const Rend
 
     const AABB& bounds = mpScene->getSceneBounds();
     const float3 extent = bounds.extent();
-    const uint32_t resolution = std::clamp(mDiffuseCacheResolution, 8u, DiffuseCache::kMaxCellsPerAxis - 2);
+    const uint32_t resolution = std::clamp(mDiffuseCacheResolution, 8u, DiffuseCache::kMaxCellsPerAxis);
     const float cellSize = std::max(extent.x, std::max(extent.y, extent.z)) / float(resolution);
 
     // Slots of the GPU's sum table. A surface crosses a few cells per cell of its extent, so this
@@ -3076,6 +3092,8 @@ void NeuralRadiosity::bakeDiffuseCache(RenderContext* pRenderContext, const Rend
         lost = uint64_t(words[2]) | (uint64_t(words[3]) << 32);
         cells = uint64_t(words[4]) | (uint64_t(words[5]) << 32);
     };
+
+    const float glossyWeight = std::clamp(mDiffuseCacheGlossyWeight, 1.f / 1024.f, 1.f);
 
     // Where the walks start.
     std::vector<float4> viewpoints;
@@ -3110,6 +3128,7 @@ void NeuralRadiosity::bakeDiffuseCache(RenderContext* pRenderContext, const Rend
         var[name]["sphereCenter"] = bounds.center();
         var[name]["sphereRadius"] = 0.5f * length(extent) * 1.001f;
         var[name]["maxValue"] = mDiffuseCacheMaxValue;
+        var[name]["glossyWeight"] = glossyWeight;
         var[name]["useNEE"] = false;
         if (mpEmissiveSampler)
         {
@@ -3229,20 +3248,21 @@ void NeuralRadiosity::bakeDiffuseCache(RenderContext* pRenderContext, const Rend
                 if (lost) break;
             }
             if (!lost) break;
-            FALCOR_CHECK(slotCount < (1u << 25), "NeuralRadiosity: the diffuse GI bake needs more than {} cells; lower diffuseCacheResolution", slotCount);
+            // 2^24 slots are 4.0e9 bytes of sums, just below what a storage buffer can be bound with.
+            FALCOR_CHECK(slotCount < (1u << 24), "NeuralRadiosity: the diffuse GI bake needs more than {} cells; lower diffuseCacheResolution", slotCount);
             slotCount *= 2;
             fmt::print("NeuralRadiosity: diffuse GI bake: the sum table was full, repeating the pass with {} slots\n", slotCount);
         }
         iterationBase += iterationsDone;
         if (!fixedLength && added < samplesPerCell * cellCount)
-            logWarning("NeuralRadiosity: the diffuse GI bake stopped at {} iterations with {} of {} samples per cell.", iterationsDone,
-                cellCount ? added / cellCount : 0, samplesPerCell);
+            warnDiffuseCache(fmt::format("NeuralRadiosity: the diffuse GI bake stopped at {} iterations with {} of {} samples per cell.", iterationsDone,
+                cellCount ? added / cellCount : 0, samplesPerCell));
 
         {
             std::vector<uint32_t> keys(slotCount), sums(size_t(slotCount) * DiffuseCache::kSumWordsPerSlot);
             pKeys->getBlob(keys.data(), 0, keys.size() * sizeof(uint32_t));
             pSums->getBlob(sums.data(), 0, sums.size() * sizeof(uint32_t));
-            mDiffuseCache.setSums(keys.data(), sums.data(), slotCount, added);
+            mDiffuseCache.setSums(keys.data(), sums.data(), slotCount, added, glossyWeight);
         }
         // Drop the pass first: its program holds the old table's buffers.
         pPass = nullptr;

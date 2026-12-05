@@ -14,7 +14,7 @@ Environment:
     NCR_GI_VIEWPOINTS  camera positions taken along the scene's animation as start points of the
                        bake's random walks (default 32; a scene without animation has the one camera)
     NCR_GI_PROPS       more pass properties as a Python dict literal, e.g.
-                       "{'diffuseCacheResolution': 512, 'diffuseCacheSamplesPerCell': 8000}"
+                       "{'diffuseCacheResolution': 1024, 'diffuseCacheSamplesPerCell': 8000}"
 """
 import os
 from falcor import *

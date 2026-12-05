@@ -698,7 +698,7 @@ private:
     bool mDiffuseCacheRebake = false;
     bool mDiffuseCacheBakeIfMissing = false;
     /// Finest cells along the longest axis of the scene's bounds (`diffuseCacheResolution`).
-    uint32_t mDiffuseCacheResolution = 512;
+    uint32_t mDiffuseCacheResolution = 1024;
     uint32_t mDiffuseCacheLevels = DiffuseCache::kMaxLevels;
     /// Bake length: the last pass runs until the finest cells hold this many samples on average
     /// (`diffuseCacheSamplesPerCell`), each pass before it half as long. `diffuseCacheIterations`
@@ -713,6 +713,9 @@ private:
     /// (`diffuseCacheDenoise`, 0 = off; DiffuseCache::finishBake).
     float mDiffuseCacheMinWeight = 8.f;
     float mDiffuseCacheDenoise = 3.f;
+    /// What a bake sample on a glossy surface weighs against one on a rough surface, so that a rough surface's
+    /// value is its own where the two share cells (`diffuseCacheGlossyWeight`; 1 = all samples alike).
+    float mDiffuseCacheGlossyWeight = 1.f / 64.f;
     /// A bake sample's own surface answers with its diffuse lobes only, where it has any
     /// (`diffuseCacheDiffuseLobes`; BakeDiffuse.cs.slang). Made no difference in bathroom.
     bool mDiffuseCacheDiffuseLobes = false;

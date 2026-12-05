@@ -91,12 +91,15 @@ void DiffuseCache::beginBake(const AABB& bounds, float cellSize, uint32_t levelC
 {
     const float3 extent = bounds.extent();
     const float longest = std::max(extent.x, std::max(extent.y, extent.z));
-    // One cell of margin on each side: samples sit on the bounds' faces.
-    cellSize = std::max(cellSize, longest / float(kMaxCellsPerAxis - 2));
+    cellSize = std::max(cellSize, longest / float(kMaxCellsPerAxis));
+    // Samples sit on the bounds' faces, so the grid starts one cell before the bounds where a key's ten bits
+    // per axis leave room for it. At the full kMaxCellsPerAxis cells there is none: the bake clamps the cell of
+    // a sample, and a sample on a face stays in the outermost cell.
+    const float margin = std::clamp(0.5f * (float(kMaxCellsPerAxis) - longest / cellSize), 0.f, 1.f) * cellSize;
 
     mInfo = {};
     mInfo.cellSize = cellSize;
-    mInfo.origin = bounds.minPoint - float3(cellSize);
+    mInfo.origin = bounds.minPoint - float3(margin);
     mInfo.levelCount = std::clamp(levelCount, 1u, kMaxLevels);
     mInfo.boundsMin = bounds.minPoint;
     mInfo.boundsMax = bounds.maxPoint;
@@ -111,7 +114,7 @@ void DiffuseCache::beginBake(const AABB& bounds, float cellSize, uint32_t levelC
     mpValues = nullptr;
 }
 
-void DiffuseCache::setSums(const uint32_t* pKeys, const uint32_t* pSums, uint32_t slotCount, uint64_t sampleCount)
+void DiffuseCache::setSums(const uint32_t* pKeys, const uint32_t* pSums, uint32_t slotCount, uint64_t sampleCount, float glossyWeight)
 {
     mAccumCell.clear();
     mAccum.clear();
@@ -127,8 +130,9 @@ void DiffuseCache::setSums(const uint32_t* pKeys, const uint32_t* pSums, uint32_
             for (int c = 0; c < 3; ++c) acc.sum[face][c] = sum(c) * kSumUnit;
             acc.weight[face] = sum(3) * kSumUnit;
             acc.square[face] = sum(4) * kSumUnit;
+            acc.count[face] = (pKeys[slot] & kSumRoughCell) ? acc.weight[face] : acc.weight[face] / double(glossyWeight);
         }
-        mAccumCell.push_back(pKeys[slot]);
+        mAccumCell.push_back(pKeys[slot] & kSumCellMask);
         mAccum.push_back(acc);
     }
     mSampleCount = sampleCount;
@@ -249,6 +253,7 @@ void DiffuseCache::finishBake(float minWeight, float denoise, uint32_t iteration
                 for (int c = 0; c < 3; ++c) dst.sum[face][c] += src.sum[face][c];
                 dst.weight[face] += src.weight[face];
                 dst.square[face] += src.square[face];
+                dst.count[face] += src.count[face];
             }
         }
     }
@@ -267,11 +272,11 @@ void DiffuseCache::finishBake(float minWeight, float denoise, uint32_t iteration
         mInfo.fallback = weight > 0.0 ? float3(float(sum[0] / weight), float(sum[1] / weight), float(sum[2] / weight)) : float3(0.f);
     }
 
-    // The table's keys: every cell with at least one face that has enough weight.
+    // The table's keys: every cell with at least one face that has enough samples.
     const auto stored = [&](const Accum& acc)
     {
         for (int face = 0; face < 6; ++face)
-            if (acc.weight[face] >= minWeight) return true;
+            if (acc.count[face] >= minWeight) return true;
         return false;
     };
     uint64_t entries = 0;
@@ -321,7 +326,8 @@ void DiffuseCache::finishBake(float minWeight, float denoise, uint32_t iteration
             for (uint32_t face = 0; face < 6; ++face)
             {
                 const double weight = acc.weight[face];
-                if (weight < minWeight) continue;
+                const double count = acc.count[face];
+                if (count < minWeight) continue;
                 float value[3];
                 for (int c = 0; c < 3; ++c) value[c] = float(acc.sum[face][c] / weight);
                 if (l + 1 < levelCount && denoise > 0.f)
@@ -341,10 +347,10 @@ void DiffuseCache::finishBake(float minWeight, float denoise, uint32_t iteration
                     {
                         const double parentMean = (parent.sum[face][0] + parent.sum[face][1] + parent.sum[face][2]) / (3.0 * parent.weight[face]);
                         const double parentVariance = std::max(parent.square[face] / parent.weight[face] - parentMean * parentMean, 0.0);
-                        variance = (weight * variance + kPriorWeight * parentVariance) / (weight + kPriorWeight);
+                        variance = (count * variance + kPriorWeight * parentVariance) / (count + kPriorWeight);
                     }
-                    // Variance of the weighted mean: at most the samples' variance over the weight (a weight is at most 1).
-                    const double noise = variance / weight;
+                    // Variance of the weighted mean: at most the samples' variance over their number (a sample counts at most 1).
+                    const double noise = variance / count;
                     const double difference = (mean - coarseMean) * (mean - coarseMean);
                     const float keep = difference > 0.0 ? float(std::clamp(1.0 - double(denoise) * noise / difference, 0.0, 1.0)) : 0.f;
                     for (int c = 0; c < 3; ++c) value[c] = coarse[c] + (value[c] - coarse[c]) * keep;
