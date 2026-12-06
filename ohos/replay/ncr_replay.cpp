@@ -47,12 +47,14 @@
 //   --cpu-prefix-sum  do the prefix sums on the CPU instead of in a compute pass (shaders/PrefixSum)
 //   --shaders <dir>   the runtime's own SPIR-V (default: shaders next to the executable)
 //   --models <dir>    the NPU models
-//   --per-pass        submit every call on its own and print the time of each (slower overall)
+//   --per-pass        submit every call on its own and print the time of each (slower overall); with
+//                     --frames also each one's average over the frames after the first
 //
 // The same source builds for Windows (build_pc.bat) and for OpenHarmony (run_device.sh).
 #include "ncr_runtime.h"
 
 #include <exception>
+#include <map>
 
 using namespace replay;
 
@@ -151,6 +153,9 @@ int run(int argc, char** argv)
     }
 
     std::vector<double> frameMs;
+    // With --per-pass: every segment's time summed over the frames after the first, in the order of their first appearance.
+    std::vector<std::string> segmentOrder;
+    std::map<std::string, std::pair<double, uint32_t>> segmentMs;
     uint32_t events = 0;
     for (uint32_t frame = 0; frame < frames; frame++)
     {
@@ -159,6 +164,20 @@ int run(int argc, char** argv)
         runtime.frame(frame == 0 ? 0.0 : dt);
         frameMs.push_back(runtime.lastFrameMs());
         events |= runtime.lastEvents();
+        if (options.perPass && frame > 0)
+        {
+            for (const auto& [name, ms] : runtime.lastTimings())
+            {
+                auto it = segmentMs.find(name);
+                if (it == segmentMs.end())
+                {
+                    segmentOrder.push_back(name);
+                    it = segmentMs.emplace(name, std::make_pair(0.0, 0u)).first;
+                }
+                it->second.first += ms;
+                it->second.second++;
+            }
+        }
     }
     if (runtime.animated())
         std::printf("animation: %u samples at %g per second, now at sample %u (%.3f s); events seen: 0x%x\n", runtime.trackSamples(), runtime.trackRate(),
@@ -170,6 +189,9 @@ int run(int argc, char** argv)
         double sum = 0.0;
         for (size_t i = 1; i < frameMs.size(); i++) sum += frameMs[i];
         std::printf("frames: %u, the first %.1f ms, the others %.1f ms on average\n", frames, frameMs[0], sum / (double)(frameMs.size() - 1));
+        // A segment that runs several times in a frame (the render windows' passes) is summed per frame.
+        for (const std::string& name : segmentOrder)
+            std::printf("  average %8.2f ms  %s\n", segmentMs[name].first / (double)(frames - 1), name.c_str());
     }
     runtime.printSummary();
 

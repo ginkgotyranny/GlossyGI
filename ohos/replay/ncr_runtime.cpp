@@ -11,6 +11,10 @@
 //   CPU   Adam + EMA for the two MLPs                                  -> the MLPs' new weights
 // The prefix sums between the passes are a compute pass as well (shaders/PrefixSum).
 //
+// Primary visibility by rasterization (NeuralRadiosity's primaryRaster): the bake records the host step
+// "rasterprimary" before FirstSmoothPass, and the runtime draws the scene into the target that pass
+// reads for the first segment of its paths (replay_raster.h), instead of the pass tracing a ray per pixel.
+//
 // The cluster-reuse render path (NeuralRadiosity::clusterReuse) adds two host steps to the program:
 //   readcounts  the host waits for the GPU and reads the specular count the next passes are sized by
 //   saveprev    this frame's G-buffer and specular mask become the next frame's "previous" copies
@@ -33,6 +37,7 @@
 #include "replay_nn.h"
 #include "replay_nnrt.h"
 #include "replay_own.h"
+#include "replay_raster.h"
 
 #include <fstream>
 #include <map>
@@ -279,6 +284,8 @@ struct Runtime::State
     Settings settings;
     bool hasPostFilter = false, hasLights = false, hasRenderPath = false;
     bool hasTrainPart = false;        // the recorded frame has steps of the training part (isTrainStep)
+    // The bake was made with primaryRaster: the runtime draws the primary visibility target (host step rasterprimary).
+    PrimaryRaster primaryRaster;
     // The bake was made with diffuseGI = baked: rough surfaces take their radiance from the table its
     // shaders read (NeuralRadiosity's DiffuseCache), and DiffNet is neither queried nor trained.
     bool diffuseBaked = false;
@@ -418,6 +425,7 @@ struct Runtime::State
         }
 
         ownPool = makeOwnPool(dev, 64, 320);
+        if (bake.namedTextures.count("primary.id") != 0) createPrimaryRaster();
         sharedTiles = networks == "npu" && !options.copyTiles && dev.sharedMemory;
         if (useTiles)
         {
@@ -449,9 +457,35 @@ struct Runtime::State
         }
     }
 
+    /// The draws of the rasterized primary visibility: every geometry instance of the bake. What is
+    /// not opaque writes "trace this pixel" instead of itself (PrimaryVisibility.slang).
+    void createPrimaryRaster()
+    {
+        if (bake.vertexBuffer == UINT32_MAX) fail("the bake has a primary visibility target but no scene vertices");
+        const Buffer* indices = bake.indexBuffer != UINT32_MAX ? &bake.buffers.at(bake.indexBuffer) : nullptr;
+        primaryRaster.create(dev, ownPool, options.shaderDir, bake.texture("primary.id"), bake.buffers.at(bake.vertexBuffer), indices, bake.vertexStride);
+        uint64_t triangles = 0;
+        uint32_t notOpaque = 0;
+        for (const Geometry& g : bake.geometry)
+        {
+            PrimaryRaster::Draw d;
+            d.geometry = g.id;
+            d.vertexWord = g.vbOffset * primaryRaster.vertexWords;
+            d.indexWord = g.indexCount > 0 ? g.ibOffset : PrimaryRaster::kNotIndexed;
+            d.vertices = (g.indexCount > 0 ? g.indexCount : g.vertexCount) / 3 * 3;
+            d.id = (g.opaque ? g.id + PrimaryRaster::kFirstInstance : PrimaryRaster::kTraceRay) | (g.index16 ? PrimaryRaster::kIndex16 : 0u);
+            primaryRaster.draws.push_back(d);
+            triangles += d.vertices / 3;
+            notOpaque += g.opaque ? 0 : 1;
+        }
+        std::printf("primary visibility: rasterized, %zu draws of %llu triangles (%u not opaque: their pixels are traced)\n",
+                    primaryRaster.draws.size(), (unsigned long long)triangles, notOpaque);
+    }
+
     ~State()
     {
         vkDeviceWaitIdle(dev.device);
+        primaryRaster.destroy(dev);
         backend.reset();   // its tensors lie over the tile buffers
         for (auto& [role, t] : tilePaths)
         {
@@ -1308,6 +1342,13 @@ struct Runtime::State
             {
                 // The end of a loop that was not run: only its training step was (Train mode).
             }
+            else if (what == "rasterprimary")
+            {
+                // NeuralRadiosity::primaryRasterPass: the scene as it is now, seen by the camera as it is now.
+                if (!primaryRaster.created()) fail("the bake's frame rasterizes the primary visibility, but the bake names no target for it");
+                primaryRaster.record(record("PrimaryRaster"), bake.viewProj(), bake.geometryTransforms.data());
+                if (options.perPass) flush();
+            }
             else if (what == "clearstats")
             {
                 // NeuralRadiosity::coneTraceScreenPass clears the ray budget's counters before every dispatch.
@@ -1362,6 +1403,7 @@ bool Runtime::hasLights() const { return s->hasLights; }
 bool Runtime::hasRenderPath() const { return s->hasRenderPath; }
 bool Runtime::clusterReuse() const { return s->clusterReuse; }
 bool Runtime::diffuseBaked() const { return s->diffuseBaked; }
+bool Runtime::primaryRaster() const { return s->primaryRaster.created(); }
 
 const char* Runtime::clusterMode() const
 {
@@ -1496,9 +1538,11 @@ double Runtime::get(const std::string& name) const
 void Runtime::writeResults(const std::string& dir) const
 {
     size_t written = 0;
+    const auto primary = s->bake.namedTextures.find("primary.id");
     for (auto& [id, texture] : s->bake.textures)
     {
-        if (!texture.storage) continue;
+        // What the passes write, and what the runtime draws for them.
+        if (!texture.storage && !(primary != s->bake.namedTextures.end() && primary->second == id)) continue;
         const std::vector<char> data = s->dev.readTexture(texture);
         writeFile(dir + "/texture" + std::to_string(id) + ".bin", data.data(), data.size());
         written++;

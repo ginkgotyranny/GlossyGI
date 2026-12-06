@@ -225,6 +225,10 @@ public:
         return sceneBlock().as<char>() + m->second.first;
     }
 
+    /// The camera's view-projection matrix as the scene's block holds it (camera.data.viewProjMat: 16
+    /// floats, row by row, jitter included), which Falcor's raster passes and primary rays share.
+    const float* viewProj() { return static_cast<const float*>(cameraMember("viewProjMat", 64)); }
+
     CameraPose camera()
     {
         CameraPose pose;
@@ -722,7 +726,10 @@ private:
         size_t textureBytes = 0;
         for (auto& [id, t] : textures)
         {
-            Texture created = dev.makeTexture(t.format, t.bytesPerPixel, t.width, t.height, t.depth, t.mips, t.layers, t.cube, t.storage);
+            // The rasterized primary visibility target is drawn into by the runtime (replay_raster.h).
+            const auto primary = namedTextures.find("primary.id");
+            const bool attachment = primary != namedTextures.end() && primary->second == id;
+            Texture created = dev.makeTexture(t.format, t.bytesPerPixel, t.width, t.height, t.depth, t.mips, t.layers, t.cube, t.storage, attachment);
             if (t.storage || textureKept[id])
             {
                 dev.initTexture(created, nullptr);   // an output, or the runtime's own: starts cleared

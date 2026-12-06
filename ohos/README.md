@@ -43,6 +43,7 @@ ohos/probes/gpu/               on-device probe: hash grids in compute, ray query
 ohos/replay/ncr_runtime.*      the runtime: runs the frames of a bake on any Vulkan device (PC and phone), rendering and
                                training, the MLPs on the NPU (phone) or on the CPU; shared by the replayer and the app
 ohos/replay/ncr_replay.cpp     the replayer, the runtime's command-line front end (Windows: build_pc.bat; phone: run_device.sh)
+ohos/replay/replay_raster.h    the runtime's own draw of the primary visibility target (what each pixel sees, without a ray)
 ohos/replay/shaders/           the runtime's own compute shaders; compile_shaders.py is their one list
 ohos/tools/spirv_info.py       capabilities and bindings of a SPIR-V module (and .layout files for the probe)
 ohos/tools/bake_check.py       resolves every SPIR-V binding of a bake to the resource the bake recorded for it
@@ -670,6 +671,55 @@ name>` picks one). (2) sibenik's camera path passes through geometry for two sam
 (samples 938 and 939 of 960): those frames are black in Falcor as well, and on the phone they take
 22 ms because nothing is shaded or trained.
 
+### Primary visibility by rasterization (2026-12-06)
+
+The desktop pass no longer traces one ray per pixel to find what the pixel sees (`CLAUDE.md`,
+"Primary visibility by rasterization"; pass property `primaryRaster`, default on): one draw of the
+scene writes, per pixel, the geometry instance and the triangle at the pixel's centre into an integer
+target, and FirstSmoothPass reads that for the first segment of its path. It still traces where the
+target does not decide (a surface that is not opaque in front: sponza's leaves and chains) and from
+the first hit on (mirrors, glass). The goal is the ray count, not the frame time.
+
+On the phone the target is drawn by the runtime, not by a baked pass (`replay_raster.h`,
+`shaders/PrimaryRaster.slang`): Falcor's raster pipeline (vertex layouts, indirect draws, the material
+system in the pixel shader) would have been a second machinery to bake and replay, and its pixel
+shader needs `SV_PrimitiveID`, a geometry-shader feature on Vulkan. What the runtime needs it has:
+
+| What | In Falcor | In the runtime |
+|---|---|---|
+| The draw | `Scene::rasterize` with `PrimaryRaster.3d.slang`, before FirstSmoothPass | host step `rasterprimary`, recorded there: one draw per geometry instance of the bake, in a render pass of the runtime's own |
+| Vertices | Falcor's vertex layout | none: the vertex shader takes the triangle and corner from `gl_VertexIndex` and reads the scene's index and vertex buffers, which the bake already holds, as storage buffers (16-bit indices two to a word) |
+| Which triangle a fragment belongs to | `SV_PrimitiveID` | a flat interpolant, `gl_VertexIndex / 3` |
+| Where on the triangle | not stored: FirstSmoothPass intersects the pixel's ray with the triangle's plane (`PrimaryVisibility.slang`), in the baked SPIR-V | the same code |
+| Transforms and camera | the scene's world matrices, `camera.getViewProj()` | the instances' transforms the track moves (`geometryTransforms`), `camera.data.viewProjMat` from the scene's block, y flipped for Vulkan's framebuffer |
+| Surfaces that are not opaque | the pixel shader writes "trace this pixel" where the material's alpha mode is not opaque | the bake's `opaque` flag per geometry, the one the acceleration structure is built with |
+| The target | a texture of the pass, bound to FirstSmoothPass as `gPrimaryID` (RG32Uint) | the bake names it (`namedtexture primary.id`); it is created as a colour attachment as well; depth buffer of the runtime's own |
+
+A bake made before 2026-12-06, or with `--props "{'primaryRaster': False}"`, has no such step and
+runs as before.
+
+Checked (`ohos/_build/s7`), 640x360, online training from a fresh model, the project's defaults:
+
+| | PC runtime (the GPU Falcor ran on) | Phone (Maleoon 955, MLPs on the NPU) |
+|---|---|---|
+| bathroom static, frame 0: the target against Falcor's | identical (0 of 460,800 values) | 9 values differ |
+| the same: G-buffer | identical, counts equal | same triangle in 99.995% of the pixels (99.999% with one ray per pixel) |
+| living-room anim (objects move, camera on its path), 61 frames against Falcor's frame 60: the target | identical | 10 values differ; same triangle 99.996%; image 47.0 dB |
+| sponza anim (leaves and chains are not opaque), the same: the target | 4 values differ | 68 values differ; same triangle 99.980%; image 43.2 dB |
+| Frame, bathroom static, 60 frames with every pass submitted on its own | | PrimaryRaster 4.25 ms (852 draws, 591,288 triangles), FirstSmoothPass 3.11 ms (3.05 ms with rays); frame 322 ms against 319 ms |
+
+So on the phone the 230,400 primary rays of a frame are gone (in sponza the pixels behind its
+alpha-tested geometry keep theirs), the picture is the same, and the frame is about 4 ms longer:
+the phone's ray queries were cheap for these rays, and the draw is not free. The draw has not been
+tuned (one draw and 128 bytes of push constants per geometry instance).
+
+The absolute times of that day are about a fifth above those of 2026-12-05 in either mode (the app:
+bathroom with the network 298 ms where it was 243 ms). That is the phone, not this change: the
+runtime of the commit before, run on the one-ray-per-pixel bake right before the new one, took
+360 ms a frame, the new runtime 354 ms on the same bake and 360 ms on the rasterizing one (31
+frames each, after an hour of continuous runs; the cause was not looked into). The app ran seven of
+the twenty-five new bakes without an error, the pictures as before (`ohos/_build/s7/tour_sheet.jpeg`).
+
 ### After a change of `NCRConfig.h`
 
 The desktop keeps alternative presets next to the header (`NCRConfig-stage3.h` is the one before
@@ -1013,4 +1063,6 @@ triangle, was suspected first and is fine (test `load16`).
    resolution; checked on the PC and on the phone, and D3D12, Vulkan and the phone compared (above).
    Diffuse GI from the table baked offline (2026-12-05): a second bake per scene file that has a
    table, picked in the app's panel; checked on the PC and on the phone, from several views (above).
+   Primary visibility by rasterization (2026-12-06): the runtime draws what each pixel sees, and
+   FirstSmoothPass traces only behind alpha-tested surfaces and after mirrors and glass (above).
    Next, when frame rate matters again: sample counts for the phone, training across frames.

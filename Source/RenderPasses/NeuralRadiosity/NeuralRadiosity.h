@@ -432,6 +432,8 @@ public:
         mConserveClusterMergeCounts = enabled;
     }
     std::string getFarModeValidationStats();
+    /// What FirstSmoothPass's first segment did in the last frame, with `primaryRasterStats` on (JSON).
+    std::string getPrimaryRasterStats();
     /// Re-run only post processing on the last immutable resolve output for exact A/B tests.
     void reapplyDiagnosticPostFilter(bool isolatedHighlight);
     void setDiagnosticEagerFrequencySurvey(bool enabled)
@@ -681,6 +683,23 @@ private:
     /// RandomSmooth gives a training sample a random direction instead of the direction the path
     /// arrived with. Off: every sample is shaded from the side it was reached from (`randomTrainDir`).
     bool mRandomTrainDir = true;
+
+    /// Primary visibility by rasterization (`primaryRaster`, default on): which triangle a pixel sees comes
+    /// from one draw of the scene into an integer target (PrimaryRaster.3d.slang) instead of one ray per
+    /// pixel. FirstSmoothPass reads it for the first segment of its paths and still traces where the
+    /// target does not decide (a surface that is not opaque in front) and after the first hit (mirrors,
+    /// glass). Off: one ray per pixel, as before.
+    bool mPrimaryRaster = true;
+    /// Test aid (`primaryRasterStats`): FirstSmoothPass counts what its first segment did (getPrimaryRasterStats).
+    bool mPrimaryRasterStats = false;
+    ref<GraphicsState> mpPrimaryRasterState;
+    ref<Program> mpPrimaryRasterProgram;
+    ref<ProgramVars> mpPrimaryRasterVars;
+    ref<Fbo> mpPrimaryRasterFbo;
+    ref<Texture> mpPrimaryID;
+    ref<Texture> mpPrimaryDepth;
+    ref<Buffer> mpPrimaryStats;
+    void primaryRasterPass(RenderContext* pRenderContext);
 
     /// Diffuse GI without the diffuse network (`diffuseGI` = "baked", for static scenes): rough pixels
     /// and the end of every RHS path read a world-space table baked offline (DiffuseCache.h). The

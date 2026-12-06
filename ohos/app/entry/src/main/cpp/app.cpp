@@ -869,11 +869,12 @@ void runScene(App& app, const SceneEntry& scene)
         json += format(",\"frame\":%u,\"frameMs\":%.2f,\"presentMs\":%.2f,\"smoothMs\":%.2f,\"trainSteps\":%u,\"events\":%u", runtime.bakedFrame() + frame,
                        runtime.lastFrameMs(), presentMs, shownMs, runtime.trainSteps(), runtime.lastEvents());
         json += format(",\"caps\":{\"animated\":%s,\"postFilter\":%s,\"lights\":%s,\"renderPath\":%s,\"train\":%s,\"savedModel\":%s,"
-                       "\"clusterReuse\":%s,\"clusterMode\":\"%s\",\"diffuseBaked\":%s,\"diffuseTableMB\":%.1f,\"diffuseCell\":%.5f}",
+                       "\"clusterReuse\":%s,\"clusterMode\":\"%s\",\"diffuseBaked\":%s,\"diffuseTableMB\":%.1f,\"diffuseCell\":%.5f,\"primaryRaster\":%s}",
                        runtime.animated() ? "true" : "false", runtime.hasPostFilter() ? "true" : "false", runtime.hasLights() ? "true" : "false",
                        runtime.hasRenderPath() ? "true" : "false", runtime.trains() ? "true" : "false", fileExists(app.modelPath(scene)) ? "true" : "false",
                        runtime.clusterReuse() ? "true" : "false", runtime.clusterMode(), runtime.diffuseBaked() ? "true" : "false",
-                       runtime.bakeValue("diffuseGI.tableBytes", 0.0) / (1024.0 * 1024.0), runtime.bakeValue("diffuseGI.cellSize", 0.0));
+                       runtime.bakeValue("diffuseGI.tableBytes", 0.0) / (1024.0 * 1024.0), runtime.bakeValue("diffuseGI.cellSize", 0.0),
+                       runtime.primaryRaster() ? "true" : "false");
         json += ",\"settings\":{";
         bool firstSetting = true;
         for (const std::string& setting : Runtime::settingNames())

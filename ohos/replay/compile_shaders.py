@@ -15,7 +15,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 SLANGC = os.environ.get("SLANGC", os.path.join(REPO, "external", "packman", "slang", "bin", "slangc.exe"))
 
-# (output name, source, extra arguments)
+# (output name, source, extra arguments[, entry point, stage]); compute shaders with the entry "main" unless said otherwise
 SHADERS = [
     ("EncodeDiff", "EncodeInputs.cs.slang", ["-DSPECULAR=0"]),
     ("EncodeSpec", "EncodeInputs.cs.slang", ["-DSPECULAR=1"]),
@@ -26,6 +26,8 @@ SHADERS = [
     ("GridOptimizer", "GridOptimizer.cs.slang", []),
     ("PrefixSum", "PrefixSum.cs.slang", []),
     ("Display", "Display.cs.slang", []),
+    ("PrimaryRasterVS", "PrimaryRaster.slang", [], "vsMain", "vertex"),
+    ("PrimaryRasterPS", "PrimaryRaster.slang", [], "psMain", "fragment"),
 ]
 
 
@@ -35,8 +37,9 @@ def main():
     out = sys.argv[1]
     os.makedirs(out, exist_ok=True)
     shaders = os.path.join(HERE, "shaders")
-    for name, source, extra in SHADERS:
-        command = [SLANGC, os.path.join(shaders, source), *extra, "-I", shaders, "-target", "spirv", "-entry", "main", "-stage", "compute",
+    for name, source, extra, *stage in SHADERS:
+        entry, kind = stage if stage else ("main", "compute")
+        command = [SLANGC, os.path.join(shaders, source), *extra, "-I", shaders, "-target", "spirv", "-entry", entry, "-stage", kind,
                    "-o", os.path.join(out, name + ".spv")]
         result = subprocess.run(command, capture_output=True, text=True)
         if result.returncode != 0:

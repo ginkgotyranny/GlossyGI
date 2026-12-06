@@ -796,6 +796,10 @@ void NeuralRadiosity::bakeExport(RenderContext* pRenderContext)
     // FirstSmoothPass and SampleRHS and travel with the bake like any other input (they are not
     // "named": a named buffer is one the passes write). What the runtime has to know is that no
     // batch has diffuse rows then.
+    // Primary visibility by rasterization: the target FirstSmoothPass reads. The runtime draws it itself
+    // (host step rasterprimary), so it is named like the other state the runtime keeps.
+    baker.record("value primary.raster {}", mPrimaryRaster && mpPrimaryID ? 1 : 0);
+    if (mPrimaryRaster && mpPrimaryID) baker.named("primary.id", mpPrimaryID);
     const bool diffuseBaked = mDiffuseBaked && mDiffuseCache.ready();
     baker.record("value diffuseGI.baked {}", diffuseBaked ? 1 : 0);
     if (diffuseBaked)

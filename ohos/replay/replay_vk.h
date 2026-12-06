@@ -420,8 +420,9 @@ struct Device
         return ms;
     }
 
+    /// `attachment`: the image is also drawn into (the rasterized primary visibility target, replay_raster.h).
     Texture makeTexture(VkFormat format, uint32_t bytesPerPixel, uint32_t width, uint32_t height, uint32_t depth, uint32_t mips,
-                        uint32_t layers, bool cube, bool storage) const
+                        uint32_t layers, bool cube, bool storage, bool attachment = false) const
     {
         Texture t;
         t.format = format; t.bytesPerPixel = bytesPerPixel; t.width = width; t.height = height; t.depth = depth;
@@ -436,7 +437,7 @@ struct Device
         ci.samples = VK_SAMPLE_COUNT_1_BIT;
         ci.tiling = VK_IMAGE_TILING_OPTIMAL;
         ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                   (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0);
+                   (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0) | (attachment ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0);
         ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         VK_CHECK(vkCreateImage(device, &ci, nullptr, &t.image));
         VkMemoryRequirements req;

@@ -36,6 +36,7 @@ interface Caps {
   diffuseBaked: boolean;     // the bake's diffuse GI is the offline table, not the diffuse network
   diffuseTableMB: number;
   diffuseCell: number;
+  primaryRaster: boolean;    // the bake rasterizes the primary visibility instead of tracing a ray per pixel
 }
 
 interface ScheduleState {
@@ -385,6 +386,14 @@ struct Index {
       return 'Diffuse GI: network (DiffNet), trained online';
     }
     return 'Diffuse GI: baked table, cell ' + caps.diffuseCell.toFixed(4) + ', ' + caps.diffuseTableMB.toFixed(1) + ' MB';
+  }
+
+  // The desktop's "Rasterize Primary Visibility" switch, which is fixed by the bake.
+  primaryText(): string {
+    const caps: Caps | undefined = this.state.caps;
+    return caps !== undefined && caps.primaryRaster === true
+      ? 'Primary visibility: rasterized (rays only behind alpha-tested surfaces, mirrors and glass)'
+      : 'Primary visibility: one ray per pixel';
   }
 
   // A variant is the scene file (static, anim), with "-dgi" when it was baked with the diffuse GI table.
@@ -757,6 +766,7 @@ struct Index {
       this.Check('FXAA', 'fxaa', 'fxaa')
       this.Line({ text: 'Specular clusters: ' + this.clusterModeText() + ' (as baked)' })
       this.Line({ text: this.diffuseGIText() })
+      this.Line({ text: this.primaryText() })
       Flex({ wrap: FlexWrap.Wrap }) {
         this.Action('Clear History', 'clearHistory', 'clusterReuse')
       }

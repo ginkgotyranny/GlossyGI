@@ -29,7 +29,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import bake_check  # noqa: E402
 
 TEXTURE_TYPES = {"RGBA32Float": np.float32, "R32Float": np.float32, "RGBA32Uint": np.uint32, "R32Uint": np.uint32,
-                 "RGBA16Float": np.float16, "RG32Float": np.float32}
+                 "RGBA16Float": np.float16, "RG32Float": np.float32, "RG32Uint": np.uint32}
 # The images that decide: the final color and the G-buffer of the primary hits.
 DECISIVE = {"gColor", "gPos", "gNormal", "gAlbedo", "gRoughness", "gVBuffer", "gDir"}
 

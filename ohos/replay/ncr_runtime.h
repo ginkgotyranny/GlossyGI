@@ -163,6 +163,9 @@ public:
     /// diffuse network gets no rows and is not trained. bakeValue("diffuseGI.tableBytes") and
     /// ("diffuseGI.cellSize") describe the table.
     bool diffuseBaked() const;
+    /// The bake was made with the pass's primaryRaster: the runtime draws which triangle each pixel sees
+    /// (replay_raster.h) and FirstSmoothPass traces rays only where that does not decide.
+    bool primaryRaster() const;
     /// The specular cluster mode the bake was made in (the desktop's clusterMode): "ClusterReuse",
     /// "ClusterReuse+Rolling" or "ClusterRolling"; "K-Means" without cluster reuse.
     const char* clusterMode() const;
