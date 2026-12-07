@@ -21,10 +21,17 @@ names. It also repairs the SPIR-V in place where Falcor's Slang leaves out what 
     geometry <globalInstanceID> <tlasInstance> <geometryIndex> <vbOffset> <ibOffset> <vertexCount> <indexCount>
              <index16> <frontFaceCW> <opaque> <12 floats: 3x4 transform>
     pass <Pass> <groupX> <groupY> <groupZ>
+    rasterpass <Pass>                                a raster program instead: spirv/<Pass>.vs.spv and .ps.spv
+    input <Pass> <location> <name>                   its vertex attributes: pos, texC, instanceID (Falcor's vertex layout)
     binding <Pass> <set> <binding> <descriptor type> <count> <shader path>
     uniform <Pass> <block> <member> <byteOffset> <byteSize>
   the frame as it executed, <step> counting calls and host steps together:
     call <step> <Pass> <dimX> <dimY> <dimZ> <batch>     <batch>: render, lhs, rhs or - (whose buffers it has bound)
+    draw <step> <Pass>                               one draw of the scene's geometry with a raster program, and
+    target <step> <index> <textureId> <r> <g> <b> <a>   the textures it draws into, by SV_TARGET index, and what
+                                                     each is cleared to before the draw (a depth pre-pass has none)
+    depth <step> less|equal <write> <clear> <width> <height>   its depth test, whether it writes depth, and whether
+                                                     the depth buffer (one for all raster passes) is cleared first
     element <step> <set> <binding> <index> buffer|texture|sampler <id>
     element <step> <set> <binding> <index> uniform <bytes> <file>
     element <step> <set> <binding> <index> accel|null
@@ -73,9 +80,28 @@ def main():
 
     problems, repaired, modules, pass_lines = [], 0, {}, []
     for name, info in bake["passes"].items():
-        repaired += spirv_fix.fix_file(os.path.join(folder, "spirv", name + ".spv"))
-        modules[name] = spirv_info.reflect(os.path.join(folder, "spirv", name + ".spv"))
-        pass_lines.append(f"pass {name} {info['group'][0]} {info['group'][1]} {info['group'][2]}")
+        if info.get("raster"):
+            # Two modules with one set of bindings between them.
+            stages = [spirv_info.reflect(os.path.join(folder, "spirv", f"{name}.{stage}.spv")) for stage in ("vs", "ps")]
+            for stage in ("vs", "ps"):
+                repaired += spirv_fix.fix_file(os.path.join(folder, "spirv", f"{name}.{stage}.spv"))
+                # A raster stage that declares ray tracing without using it loses the device on the phone.
+                spirv_fix.strip_unused_ray_tracing(os.path.join(folder, "spirv", f"{name}.{stage}.spv"))
+            # The G-buffer draw tests for the depth the pre-pass wrote: both must compute the same position.
+            spirv_fix.make_position_invariant(os.path.join(folder, "spirv", f"{name}.vs.spv"))
+            merged = {}
+            for module in stages:
+                for b in module["bindings"]:
+                    merged.setdefault((b["set"], b["binding"], b["descriptor"]), b)
+            modules[name] = {"bindings": sorted(merged.values(), key=lambda b: (b["set"] if b["set"] is not None else -1,
+                                                                                 b["binding"] if b["binding"] is not None else -1))}
+            pass_lines.append(f"rasterpass {name}")
+            for i in stages[0]["inputs"]:
+                pass_lines.append(f"input {name} {i['location']} {i['name'].split('.')[-1]}")
+        else:
+            repaired += spirv_fix.fix_file(os.path.join(folder, "spirv", name + ".spv"))
+            modules[name] = spirv_info.reflect(os.path.join(folder, "spirv", name + ".spv"))
+            pass_lines.append(f"pass {name} {info['group'][0]} {info['group'][1]} {info['group'][2]}")
         for b in modules[name]["bindings"]:
             if b["descriptor"] == "push_constant":
                 problems.append(f"{name}: push constants are not supported ({b['name']})")
@@ -94,7 +120,16 @@ def main():
             continue
         step = entry[1]
         call = bake["calls"][step]
-        program_lines.append(f"call {step} {call['pass']} {call['dims'][0]} {call['dims'][1]} {call['dims'][2]} {bake_check.call_batch(bake, call)}")
+        if "targets" in call:
+            program_lines.append(f"draw {step} {call['pass']}")
+            for index, texture in sorted(call["targets"].items()):
+                clear = " ".join(repr(x) for x in call["clears"][index])
+                program_lines.append(f"target {step} {index} {texture} {clear}")
+                storage_textures.add(texture)   # written by the frame: nothing to load
+            if "depth" in call:
+                program_lines.append(f"depth {step} " + " ".join(call["depth"]))
+        else:
+            program_lines.append(f"call {step} {call['pass']} {call['dims'][0]} {call['dims'][1]} {call['dims'][2]} {bake_check.call_batch(bake, call)}")
         for b in modules[call["pass"]]["bindings"]:
             if b["descriptor"] == "push_constant":
                 continue

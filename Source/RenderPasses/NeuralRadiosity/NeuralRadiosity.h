@@ -432,8 +432,6 @@ public:
         mConserveClusterMergeCounts = enabled;
     }
     std::string getFarModeValidationStats();
-    /// What FirstSmoothPass's first segment did in the last frame, with `primaryRasterStats` on (JSON).
-    std::string getPrimaryRasterStats();
     /// Re-run only post processing on the last immutable resolve output for exact A/B tests.
     void reapplyDiagnosticPostFilter(bool isolatedHighlight);
     void setDiagnosticEagerFrequencySurvey(bool enabled)
@@ -540,6 +538,19 @@ private:
     /// A pass this frame had nothing to do for (no specular pixel yet): the bake still needs its
     /// shader and bindings, since later frames of the replay run it. Recorded with zero items.
     void bakeSkippedPass(const ref<ComputePass>& pPass, const char* name);
+    /// Records a draw of the scene with a raster program, its bindings and its render targets.
+    /// `depthFunc`: "less" or "equal"; `depthClear`: the draw starts from a cleared depth buffer (otherwise
+    /// from the one the draw before it left).
+    void bakeDraw(
+        const ref<Program>& pProgram,
+        const ref<ProgramVars>& pVars,
+        const char* name,
+        const std::vector<ref<Texture>>& targets,
+        const std::vector<float4>& clears,
+        const char* depthFunc,
+        bool depthWrite,
+        bool depthClear
+    );
     void bakeHost(const std::string& step);
     bool bakeRecording() const;   // this frame is being recorded
     void bakeExport(RenderContext* pRenderContext);
@@ -684,22 +695,25 @@ private:
     /// arrived with. Off: every sample is shaded from the side it was reached from (`randomTrainDir`).
     bool mRandomTrainDir = true;
 
-    /// Primary visibility by rasterization (`primaryRaster`, default on): which triangle a pixel sees comes
-    /// from one draw of the scene into an integer target (PrimaryRaster.3d.slang) instead of one ray per
-    /// pixel. FirstSmoothPass reads it for the first segment of its paths and still traces where the
-    /// target does not decide (a surface that is not opaque in front) and after the first hit (mirrors,
-    /// glass). Off: one ray per pixel, as before.
+    /// The G-buffer by rasterization (`primaryRaster`, default on), as a deferred renderer makes it: one
+    /// draw of the scene (GBufferRaster.3d.slang) writes what each pixel sees, a small compute pass
+    /// (GBufferFinish.cs.slang) the sky and the masks, and no ray is traced for it. A mirror or glass is
+    /// then a glossy surface the specular network answers for, in the render and in the training samples.
+    /// Off: FirstSmoothPass, which traces a path per pixel and follows mirrors and glass.
     bool mPrimaryRaster = true;
-    /// Test aid (`primaryRasterStats`): FirstSmoothPass counts what its first segment did (getPrimaryRasterStats).
-    bool mPrimaryRasterStats = false;
-    ref<GraphicsState> mpPrimaryRasterState;
-    ref<Program> mpPrimaryRasterProgram;
-    ref<ProgramVars> mpPrimaryRasterVars;
-    ref<Fbo> mpPrimaryRasterFbo;
-    ref<Texture> mpPrimaryID;
-    ref<Texture> mpPrimaryDepth;
-    ref<Buffer> mpPrimaryStats;
-    void primaryRasterPass(RenderContext* pRenderContext);
+    ref<GraphicsState> mpGBufferRasterState;
+    ref<Program> mpGBufferRasterProgram;
+    ref<ProgramVars> mpGBufferRasterVars;
+    ref<Fbo> mpGBufferRasterFbo;
+    /// The depth pre-pass of the rasterized G-buffer (same file and vertex stage, entry psDepth).
+    ref<GraphicsState> mpGBufferDepthState;
+    ref<Program> mpGBufferDepthProgram;
+    ref<ProgramVars> mpGBufferDepthVars;
+    ref<Fbo> mpGBufferDepthFbo;
+    ref<Texture> mpGBufferDepth;
+    ref<Texture> mpGBufferRasterColor;   ///< The draw's colour target; GBufferFinish copies it into the colour output.
+    ref<ComputePass> mpGBufferFinish;
+    void gbufferRasterPass(RenderContext* pRenderContext, const RenderData& renderData);
 
     /// Diffuse GI without the diffuse network (`diffuseGI` = "baked", for static scenes): rough pixels
     /// and the end of every RHS path read a world-space table baked offline (DiffuseCache.h). The

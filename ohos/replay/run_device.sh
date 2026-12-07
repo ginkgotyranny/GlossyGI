@@ -59,7 +59,7 @@ EOF
 export MSYS_NO_PATHCONV=1
 "$HDC" shell "rm -rf $DEVICE_DIR && mkdir -p $DEVICE_DIR/out" > /dev/null
 (cd "$OUT" && "$HDC" file send bundle.tar "$DEVICE_DIR/bundle.tar" > /dev/null)
-"$HDC" shell "cd $DEVICE_DIR && tar -xf bundle.tar && rm bundle.tar && chmod 755 ncr_replay && ./ncr_replay bake $DEVICE_MODEL out --models models $* 2>&1" | tr -d '\r' | tee "$OUT/device.log"
+"$HDC" shell "cd $DEVICE_DIR && tar -xf bundle.tar && rm bundle.tar && chmod 755 ncr_replay && NCR_REPLAY_CAPS=${NCR_REPLAY_CAPS:-0} ./ncr_replay bake $DEVICE_MODEL out --models models $* 2>&1" | tr -d '\r' | tee "$OUT/device.log"
 
 # The results, as one file.
 "$HDC" shell "cd $DEVICE_DIR && tar -cf out.tar out" > /dev/null

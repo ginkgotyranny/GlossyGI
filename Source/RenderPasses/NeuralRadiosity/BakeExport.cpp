@@ -187,6 +187,43 @@ public:
         walk("", "", pPass->getRootVar());
     }
 
+    /// One draw of the scene with a raster program (Scene::rasterize): its two modules, everything it had
+    /// bound, and the textures it drew into, in the order of its SV_TARGETs, each with the value it was
+    /// cleared to (an integer target: zero), and how it used the depth buffer the raster passes share
+    /// (a depth pre-pass has no targets). The runtime draws the bake's
+    /// geometry instances itself, with Falcor's vertex layout (position, packed normal and tangent,
+    /// texture coordinate, and per instance the geometry instance id).
+    void draw(
+        const std::string& name,
+        const ref<Program>& pProgram,
+        const ref<ProgramVars>& pVars,
+        const std::vector<ref<Texture>>& targets,
+        const std::vector<float4>& clears,
+        const char* depthFunc,
+        bool depthWrite,
+        bool depthClear,
+        uint2 frameDim
+    )
+    {
+        mPass = name;
+        mRecordLayout = mPasses.insert(name).second;
+        if (mRecordLayout)
+        {
+            const auto pKernels = pProgram->getActiveVersion()->getKernels(mpDevice, pVars.get());
+            const auto vs = pKernels->getKernel(ShaderType::Vertex)->getBlobData();
+            const auto ps = pKernels->getKernel(ShaderType::Pixel)->getBlobData();
+            writeFile(mDir / "spirv" / (name + ".vs.spv"), vs.data, vs.size);
+            writeFile(mDir / "spirv" / (name + ".ps.spv"), ps.data, ps.size);
+            record("rasterpass {}", name);
+        }
+        mCall = mStep++;
+        record("draw {} {}", mCall, name);
+        for (size_t i = 0; i < targets.size(); i++)
+            record("target {} {} {} {} {} {} {}", mCall, i, textureId(targets[i].get()), clears[i].x, clears[i].y, clears[i].z, clears[i].w);
+        record("depth {} {} {} {} {} {}", mCall, depthFunc, depthWrite ? 1 : 0, depthClear ? 1 : 0, frameDim.x, frameDim.y);
+        walk("", "", pVars->getRootVar());
+    }
+
     /// The scene's buffers an animation can change: everything bound in gScene but the vertices and
     /// indices, by id, with the shader path and array index they were first seen bound at.
     const std::map<uint32_t, std::pair<std::string, uint32_t>>& sceneBuffers() const { return mSceneBuffers; }
@@ -715,6 +752,21 @@ void NeuralRadiosity::executePass(RenderContext* pRenderContext, const ref<Compu
         gBaker->call(name, pPass, dims);
 }
 
+void NeuralRadiosity::bakeDraw(
+    const ref<Program>& pProgram,
+    const ref<ProgramVars>& pVars,
+    const char* name,
+    const std::vector<ref<Texture>>& targets,
+    const std::vector<float4>& clears,
+    const char* depthFunc,
+    bool depthWrite,
+    bool depthClear
+)
+{
+    if (gBaker)
+        gBaker->draw(name, pProgram, pVars, targets, clears, depthFunc, depthWrite, depthClear, mFrameDim);
+}
+
 void NeuralRadiosity::bakeSkippedPass(const ref<ComputePass>& pPass, const char* name)
 {
     if (gBaker)
@@ -796,10 +848,8 @@ void NeuralRadiosity::bakeExport(RenderContext* pRenderContext)
     // FirstSmoothPass and SampleRHS and travel with the bake like any other input (they are not
     // "named": a named buffer is one the passes write). What the runtime has to know is that no
     // batch has diffuse rows then.
-    // Primary visibility by rasterization: the target FirstSmoothPass reads. The runtime draws it itself
-    // (host step rasterprimary), so it is named like the other state the runtime keeps.
-    baker.record("value primary.raster {}", mPrimaryRaster && mpPrimaryID ? 1 : 0);
-    if (mPrimaryRaster && mpPrimaryID) baker.named("primary.id", mpPrimaryID);
+    // The G-buffer by rasterization: the frame holds a draw (GBufferRaster) instead of FirstSmoothPass.
+    baker.record("value primary.raster {}", mPrimaryRaster ? 1 : 0);
     const bool diffuseBaked = mDiffuseBaked && mDiffuseCache.ready();
     baker.record("value diffuseGI.baked {}", diffuseBaked ? 1 : 0);
     if (diffuseBaked)

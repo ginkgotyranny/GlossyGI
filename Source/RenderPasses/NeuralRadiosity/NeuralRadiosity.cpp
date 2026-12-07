@@ -148,8 +148,8 @@ namespace
     const char kDiffTrainOnGlossy[] = "diffTrainOnGlossy";
     const char kRandomTrainDir[] = "randomTrainDir";
     const char kPrimaryRaster[] = "primaryRaster";
-    const char kPrimaryRasterStats[] = "primaryRasterStats";
-    const char kPrimaryRasterFile[] = "RenderPasses/NeuralRadiosity/PrimaryRaster.3d.slang";
+    const char kGBufferRasterFile[] = "RenderPasses/NeuralRadiosity/GBufferRaster.3d.slang";
+    const char kGBufferFinishFile[] = "RenderPasses/NeuralRadiosity/GBufferFinish.cs.slang";
     // Diffuse GI from a baked table instead of the diffuse network (static scenes).
     const char kDiffuseGI[] = "diffuseGI";
     const char kDiffuseCachePath[] = "diffuseCachePath";
@@ -331,7 +331,6 @@ static void regNeuralRadiosity(pybind11::module& m)
     pass.def("reapplyDiagnosticPostFilter", &NeuralRadiosity::reapplyDiagnosticPostFilter);
     pass.def("getDiagnosticPostFilterInput", &NeuralRadiosity::getDiagnosticPostFilterInput);
     pass.def("getFarModeValidationStats", &NeuralRadiosity::getFarModeValidationStats);
-    pass.def("getPrimaryRasterStats", &NeuralRadiosity::getPrimaryRasterStats);
     pass.def("setDiagnosticHistoryFrozen", &NeuralRadiosity::setDiagnosticHistoryFrozen);
     pass.def_property("trainingPaused", &NeuralRadiosity::getTrainingPaused, &NeuralRadiosity::setTrainingPaused);
     pass.def("requestCameraTrainingHeat", &NeuralRadiosity::requestCameraTrainingHeat);
@@ -391,8 +390,6 @@ NeuralRadiosity::NeuralRadiosity(ref<Device> pDevice, const Properties& props) :
             mRandomTrainDir = value;
         else if (key == kPrimaryRaster)
             mPrimaryRaster = value;
-        else if (key == kPrimaryRasterStats)
-            mPrimaryRasterStats = value;
         else if (key == kDiffuseGI)
         {
             const std::string mode = value;
@@ -728,7 +725,6 @@ Properties NeuralRadiosity::getProperties() const
     props[kDiffTrainOnGlossy] = mDiffTrainOnGlossy;
     props[kRandomTrainDir] = mRandomTrainDir;
     props[kPrimaryRaster] = mPrimaryRaster;
-    props[kPrimaryRasterStats] = mPrimaryRasterStats;
     props[kDiffuseGI] = mDiffuseBaked ? "baked" : "nn";
     if (!mDiffuseCachePath.empty()) props[kDiffuseCachePath] = mDiffuseCachePath;
     props[kDiffuseCacheTrainNetwork] = mDiffuseCacheTrainNetwork;
@@ -799,7 +795,8 @@ RenderPassReflection NeuralRadiosity::reflect(const CompileData& compileData)
     const uint2 sz = RenderPassHelpers::calculateIOSize(mOutputSizeSelection, mFixedOutputSize, compileData.defaultTexDims);
 
     addRenderPassInputs(reflector, kInputChannels);
-    addRenderPassOutputs(reflector, kOutputChannels, ResourceBindFlags::UnorderedAccess, sz);
+    // The G-buffer channels are also the targets the rasterized G-buffer is drawn into.
+    addRenderPassOutputs(reflector, kOutputChannels, ResourceBindFlags::UnorderedAccess | ResourceBindFlags::RenderTarget, sz);
 
     return reflector;
 }
@@ -1047,15 +1044,16 @@ void NeuralRadiosity::renderUI(Gui::Widgets& widget)
         {
             mVarsChanged = true;
         }
-        if (training.checkbox("Rasterize Primary Visibility", mPrimaryRaster))
+        if (training.checkbox("Rasterize G-Buffer", mPrimaryRaster))
         {
-            // A compile-time switch of FirstSmoothPass.
-            mpFirstSmoothPass = nullptr;
+            // Also a compile-time switch of the training samples (mirrors and glass as glossy surfaces).
+            mpRandomSmooth = nullptr;
             mVarsChanged = true;
         }
         training.tooltip(
-            "The first segment of every pixel's path comes from one draw of the scene instead of one ray per pixel.\n"
-            "Rays are still traced where a surface that is not opaque is in front, and after a mirror or glass."
+            "The G-buffer comes from one draw of the scene instead of a traced path per pixel.\n"
+            "Mirrors and glass are then glossy surfaces the specular network answers for.\n"
+            "Off: FirstSmoothPass traces a ray per pixel and follows mirrors and glass."
         );
         training.var("RHS Glossy Bounces", mRhsGlossyBounces, 0u, 8u);
         training.tooltip(
@@ -1311,9 +1309,13 @@ void NeuralRadiosity::setScene(RenderContext* pRenderContext, const ref<Scene>& 
     mpDiagnosticLHS.reset();
     mpDiagnosticRHS.reset();
     mpFirstSmoothPass = nullptr;
-    mpPrimaryRasterProgram = nullptr;
-    mpPrimaryRasterVars = nullptr;
-    mpPrimaryRasterState = nullptr;
+    mpGBufferRasterProgram = nullptr;
+    mpGBufferRasterVars = nullptr;
+    mpGBufferRasterState = nullptr;
+    mpGBufferDepthProgram = nullptr;
+    mpGBufferDepthVars = nullptr;
+    mpGBufferDepthState = nullptr;
+    mpGBufferFinish = nullptr;
     mpConeTrace = nullptr;
     mpSpecPrimary = nullptr;
     mpClusterReproject = nullptr;
@@ -1629,6 +1631,11 @@ void NeuralRadiosity::train(RenderContext* pRenderContext, const RenderData& ren
 
 void NeuralRadiosity::firstSmoothPass(RenderContext* pRenderContext, const RenderData& renderData)
 {
+    if (mPrimaryRaster)
+    {
+        gbufferRasterPass(pRenderContext, renderData);
+        return;
+    }
     FALCOR_PROFILE(pRenderContext, "FirstSmoothPass");
 
     ShaderVar var = mpFirstSmoothPass->getRootVar();
@@ -1639,76 +1646,96 @@ void NeuralRadiosity::firstSmoothPass(RenderContext* pRenderContext, const Rende
     var["specActive"] = mpRenderBatch->specActive;
     var["specIndex"] = mpRenderBatch->specIndex;
     bindDiffuseCache(var["gFirstSmoothPass"]);
-    if (mPrimaryRaster)
-    {
-        // The phone's runtime draws the target itself at this point of the frame (ohos/replay/replay_raster.h).
-        bakeHost("rasterprimary");
-        primaryRasterPass(pRenderContext);
-        var["gPrimaryID"] = mpPrimaryID;
-        if (mPrimaryRasterStats)
-        {
-            if (!mpPrimaryStats) mpPrimaryStats = mpDevice->createStructuredBuffer(sizeof(uint32_t), 4);
-            pRenderContext->clearUAV(mpPrimaryStats->getUAV().get(), uint4(0));
-            var["gPrimaryStats"] = mpPrimaryStats;
-        }
-    }
 
     mpScene->bindShaderDataForRaytracing(pRenderContext, var["gScene"]);
 
     executePass(pRenderContext, mpFirstSmoothPass, "FirstSmoothPass", uint3(mFrameDim, 1));
 }
 
-void NeuralRadiosity::primaryRasterPass(RenderContext* pRenderContext)
+void NeuralRadiosity::gbufferRasterPass(RenderContext* pRenderContext, const RenderData& renderData)
 {
-    FALCOR_PROFILE(pRenderContext, "PrimaryRaster");
-
-    if (!mpPrimaryRasterProgram)
+    if (!mpGBufferDepth || mpGBufferDepth->getWidth() != mFrameDim.x || mpGBufferDepth->getHeight() != mFrameDim.y)
     {
-        ProgramDesc desc;
-        desc.addShaderModules(mpScene->getShaderModules());
-        desc.addShaderLibrary(kPrimaryRasterFile).vsEntry("vsMain").psEntry("psMain");
-        desc.addTypeConformances(mpScene->getTypeConformances());
-        mpPrimaryRasterProgram = Program::create(mpDevice, desc, mpScene->getSceneDefines());
-        mpPrimaryRasterVars = ProgramVars::create(mpDevice, mpPrimaryRasterProgram.get());
-        mpPrimaryRasterState = GraphicsState::create(mpDevice);
-        mpPrimaryRasterState->setProgram(mpPrimaryRasterProgram);
-        // The nearest surface wins; of two in one place, the one drawn first (a ray picks either).
-        DepthStencilState::Desc depth;
-        depth.setDepthFunc(ComparisonFunc::Less).setDepthWriteMask(true);
-        mpPrimaryRasterState->setDepthStencilState(DepthStencilState::create(depth));
-        mpPrimaryRasterFbo = Fbo::create(mpDevice);
+        mpGBufferDepth = mpDevice->createTexture2D(mFrameDim.x, mFrameDim.y, ResourceFormat::D32Float, 1, 1, nullptr, ResourceBindFlags::DepthStencil);
+        mpGBufferDepth->setName("NeuralRadiosity.GBufferDepth");
+        mpGBufferRasterColor = mpDevice->createTexture2D(
+            mFrameDim.x, mFrameDim.y, ResourceFormat::RGBA32Float, 1, 1, nullptr,
+            ResourceBindFlags::RenderTarget | ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess
+        );
+        mpGBufferRasterColor->setName("NeuralRadiosity.GBufferRasterColor");
     }
-    if (!mpPrimaryID || mpPrimaryID->getWidth() != mFrameDim.x || mpPrimaryID->getHeight() != mFrameDim.y)
+    // The render targets, in the order of GBufferPSOut, and what each holds where no surface is drawn:
+    // what FirstSmoothPass left for a ray that missed. No compute pass writes a target afterwards
+    // (GBufferFinish.cs.slang says why), so the colour, which the later passes write, is drawn into a
+    // texture of its own.
+    struct Target { const char* name; float4 clear; };
+    static const Target kTargets[] = {
+        {nullptr, float4(0.f)}, // mpGBufferRasterColor
+        {"vbuffer", float4(0.f)},
+        {"pos", float4(0.f, 0.f, 0.f, 1.f)},
+        {"normal", float4(0.f)},
+        {"albedo", float4(0.f)},
+        {"roughness", float4(1.f)},
+        {"primaryPos", float4(0.f)},
+        {"active", float4(0.f)},
+    };
+    std::vector<ref<Texture>> targets;
+    std::vector<float4> clears;
+    for (const Target& target : kTargets)
     {
-        mpPrimaryID = mpDevice->createTexture2D(
-            mFrameDim.x, mFrameDim.y, ResourceFormat::RG32Uint, 1, 1, nullptr,
-            ResourceBindFlags::RenderTarget | ResourceBindFlags::ShaderResource | ResourceBindFlags::UnorderedAccess);
-        mpPrimaryID->setName("NeuralRadiosity.PrimaryID");
-        mpPrimaryDepth = mpDevice->createTexture2D(
-            mFrameDim.x, mFrameDim.y, ResourceFormat::D32Float, 1, 1, nullptr, ResourceBindFlags::DepthStencil);
-        mpPrimaryDepth->setName("NeuralRadiosity.PrimaryDepth");
+        targets.push_back(target.name ? renderData.getTexture(target.name) : mpGBufferRasterColor);
+        clears.push_back(target.clear);
     }
-
-    // An integer target is cleared as a UAV. 0 is "nothing drawn" (PrimaryVisibility.slang).
-    pRenderContext->clearUAV(mpPrimaryID->getUAV().get(), uint4(0));
-    pRenderContext->clearDsv(mpPrimaryDepth->getDSV().get(), 1.f, 0);
-    mpPrimaryRasterFbo->attachColorTarget(mpPrimaryID, 0);
-    mpPrimaryRasterFbo->attachDepthStencilTarget(mpPrimaryDepth);
-    mpPrimaryRasterState->setFbo(mpPrimaryRasterFbo); // sets the viewport
-
-    // The faces a ray would skip are culled (RAY_FLAGS follows the same switch).
+    // No culling unless forced: a ray hits a surface from either side.
     const RasterizerState::CullMode cullMode = mForceCullMode ? mCullMode : RasterizerState::CullMode::None;
-    mpScene->rasterize(pRenderContext, mpPrimaryRasterState.get(), mpPrimaryRasterVars.get(), cullMode);
-}
+    {
+        // Depth only, with the alpha test: the nearest surface per pixel.
+        FALCOR_PROFILE(pRenderContext, "GBufferDepth");
+        pRenderContext->clearDsv(mpGBufferDepth->getDSV().get(), 1.f, 0);
+        mpGBufferDepthFbo->attachDepthStencilTarget(mpGBufferDepth);
+        mpGBufferDepthState->setFbo(mpGBufferDepthFbo); // sets the viewport
+        ShaderVar var = mpGBufferDepthVars->getRootVar();
+        var["gGBufferRaster"]["frameDim"] = mFrameDim;
+        bindDiffuseCache(var["gGBufferRaster"]);
+        mpScene->rasterize(pRenderContext, mpGBufferDepthState.get(), mpGBufferDepthVars.get(), cullMode);
+        bakeDraw(mpGBufferDepthProgram, mpGBufferDepthVars, "GBufferDepth", {}, {}, "less", true, true);
+    }
+    {
+        // The G-buffer of those surfaces: depth test Equal, each pixel's material evaluated once.
+        FALCOR_PROFILE(pRenderContext, "GBufferRaster");
+        // Integer targets are cleared as UAVs (to zero).
+        for (size_t i = 0; i < targets.size(); i++)
+        {
+            if (isIntegerFormat(targets[i]->getFormat())) pRenderContext->clearUAV(targets[i]->getUAV().get(), uint4(0));
+            else pRenderContext->clearRtv(targets[i]->getRTV().get(), clears[i]);
+        }
+        for (uint32_t i = 0; i < targets.size(); i++) mpGBufferRasterFbo->attachColorTarget(targets[i], i);
+        mpGBufferRasterFbo->attachDepthStencilTarget(mpGBufferDepth);
+        mpGBufferRasterState->setFbo(mpGBufferRasterFbo); // sets the viewport
 
-std::string NeuralRadiosity::getPrimaryRasterStats()
-{
-    uint32_t counts[4] = {};
-    if (mpPrimaryStats && mPrimaryRaster && mPrimaryRasterStats)
-        mpDevice->getRenderContext()->readBuffer(mpPrimaryStats.get(), counts, 0, sizeof(counts));
-    return nlohmann::json({{"enabled", mPrimaryRaster}, {"pixels", uint64_t(mFrameDim.x) * mFrameDim.y},
-        {"rasterized", counts[0]}, {"traced_not_opaque", counts[1]}, {"traced_fallback", counts[2]},
-        {"rays_after_first_hit", counts[3]}}).dump();
+        ShaderVar var = mpGBufferRasterVars->getRootVar();
+        var["gGBufferRaster"]["frameDim"] = mFrameDim;
+        bindDiffuseCache(var["gGBufferRaster"]);
+        mpScene->rasterize(pRenderContext, mpGBufferRasterState.get(), mpGBufferRasterVars.get(), cullMode);
+        bakeDraw(mpGBufferRasterProgram, mpGBufferRasterVars, "GBufferRaster", targets, clears, "equal", false, false);
+    }
+    {
+        FALCOR_PROFILE(pRenderContext, "GBufferFinish");
+        ShaderVar var = mpGBufferFinish->getRootVar();
+        var["gGBufferFinish"]["frameDim"] = mFrameDim;
+        var["gVBuffer"] = renderData.getTexture(kOutputVBuffer);
+        var["gActive"] = renderData.getTexture(kOutputActive);
+        var["gRasterColor"] = mpGBufferRasterColor;
+        var["gColor"] = renderData.getTexture(kOutputColor);
+        var["gDir"] = renderData.getTexture(kOutputDir);
+        var["gRoughness"] = renderData.getTexture(kOutputRoughness);
+        var["diffActive"] = mpRenderBatch->diffActive;
+        var["diffIndex"] = mpRenderBatch->diffIndex;
+        var["specActive"] = mpRenderBatch->specActive;
+        var["specIndex"] = mpRenderBatch->specIndex;
+        mpScene->bindShaderData(var["gScene"]);
+        executePass(pRenderContext, mpGBufferFinish, "GBufferFinish", uint3(mFrameDim, 1));
+    }
 }
 
 void NeuralRadiosity::compactPass(RenderContext* pRenderContext, const RenderData& renderData, const RenderIOWindow& window)
@@ -2519,6 +2546,44 @@ void NeuralRadiosity::updatePrograms(RenderContext* pRenderContext, const Render
         DefineList buildDefines = defines;
         buildDefines.add("PREFILT_ENV_CUBEMAP_BUILD_PASS", "1");
         mpPrefiltEnvDownsamplePass = ComputePass::create(mpDevice, desc, buildDefines, true);
+    }
+
+    if (!mpGBufferRasterProgram)
+    {
+        ProgramDesc desc = baseDesc;
+        desc.addShaderLibrary(kGBufferRasterFile).vsEntry("vsMain").psEntry("psMain");
+        mpGBufferRasterProgram = Program::create(mpDevice, desc, defines);
+        mpGBufferRasterVars = ProgramVars::create(mpDevice, mpGBufferRasterProgram.get());
+        mpGBufferRasterState = GraphicsState::create(mpDevice);
+        mpGBufferRasterState->setProgram(mpGBufferRasterProgram);
+        // Only the surface the depth pre-pass found is shaded (of two in one place, both: the later draw stays).
+        DepthStencilState::Desc depth;
+        depth.setDepthFunc(ComparisonFunc::Equal).setDepthWriteMask(false);
+        mpGBufferRasterState->setDepthStencilState(DepthStencilState::create(depth));
+        mpGBufferRasterFbo = Fbo::create(mpDevice);
+    }
+
+    if (!mpGBufferDepthProgram)
+    {
+        // The depth pre-pass: the same vertex stage, so the second draw's depths are equal to the bit.
+        ProgramDesc desc = baseDesc;
+        desc.addShaderLibrary(kGBufferRasterFile).vsEntry("vsMain").psEntry("psDepth");
+        mpGBufferDepthProgram = Program::create(mpDevice, desc, defines);
+        mpGBufferDepthVars = ProgramVars::create(mpDevice, mpGBufferDepthProgram.get());
+        mpGBufferDepthState = GraphicsState::create(mpDevice);
+        mpGBufferDepthState->setProgram(mpGBufferDepthProgram);
+        // The nearest surface wins.
+        DepthStencilState::Desc depth;
+        depth.setDepthFunc(ComparisonFunc::Less).setDepthWriteMask(true);
+        mpGBufferDepthState->setDepthStencilState(DepthStencilState::create(depth));
+        mpGBufferDepthFbo = Fbo::create(mpDevice);
+    }
+
+    if (!mpGBufferFinish)
+    {
+        ProgramDesc desc = baseDesc;
+        desc.addShaderLibrary(kGBufferFinishFile).csEntry("main");
+        mpGBufferFinish = ComputePass::create(mpDevice, desc, defines, true);
     }
 
     if (!mpFirstSmoothPass)
@@ -3438,8 +3503,7 @@ DefineList NeuralRadiosity::getShaderDefines(const RenderData& renderData) const
     defines.add("RS_RR_PROB", std::to_string(mRSRRProb));
     defines.add("RS_RANDOM_WI", mRandomTrainDir ? "1" : "0");
     defines.add("DIFFUSE_CACHE", mDiffuseBaked ? (mDiffuseCacheTrainNetwork ? "2" : "1") : "0");
-    defines.add("PRIMARY_RASTER", mPrimaryRaster ? "1" : "0");
-    defines.add("PRIMARY_RASTER_STATS", mPrimaryRaster && mPrimaryRasterStats ? "1" : "0");
+    defines.add("DELTA_AS_GLOSSY", mPrimaryRaster ? "1" : "0");
     // Setup ray flags.
     RayFlags rayFlags = RayFlags::None;
     if (mForceCullMode && mCullMode == RasterizerState::CullMode::Front)

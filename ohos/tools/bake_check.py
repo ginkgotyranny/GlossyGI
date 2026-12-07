@@ -32,10 +32,25 @@ def load(folder):
                 bake["frame"] = {"width": int(p[1]), "height": int(p[2]), "frameCount": int(p[3])}
             elif kind == "pass":
                 bake["passes"][p[1]] = {"group": [int(x) for x in p[2:5]]}
+            elif kind == "rasterpass":
+                # A raster program (vertex and fragment module): spirv/<Pass>.vs.spv, spirv/<Pass>.ps.spv.
+                bake["passes"][p[1]] = {"group": [1, 1, 1], "raster": True}
             elif kind == "call":
                 step = int(p[1])
                 bake["calls"][step] = {"pass": p[2], "dims": [int(x) for x in p[3:6]], "binds": {}}
                 bake["program"].append(("call", step))
+            elif kind == "draw":
+                # One draw of the scene with a raster program; "target <step> <index> <texture> <clear r g b a>"
+                # lines follow.
+                step = int(p[1])
+                bake["calls"][step] = {"pass": p[2], "dims": [0, 0, 0], "binds": {}, "targets": {}, "clears": {}}
+                bake["program"].append(("call", step))
+            elif kind == "target":
+                bake["calls"][int(p[1])]["targets"][int(p[2])] = int(p[3])
+                bake["calls"][int(p[1])]["clears"][int(p[2])] = [float(x) for x in p[4:8]] if len(p) >= 8 else [0.0] * 4
+            elif kind == "depth":
+                # depth <step> less|equal <write> <clear> <width> <height>: how the draw uses the depth buffer.
+                bake["calls"][int(p[1])]["depth"] = p[2:7]
             elif kind == "cbind":
                 # cbind <step> <path> <index> <kind> [...]
                 bake["calls"][int(p[1])]["binds"][(p[2], int(p[3]))] = p[4:]

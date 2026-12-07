@@ -3,29 +3,7 @@ import Scene.RaytracingInline;
 import PathState;
 import RayTraceHelper;
 
-// 1: the first segment of a pixel's path comes from the rasterized primary visibility target
-// (PrimaryRaster.3d.slang) instead of a ray; a ray is traced only where that target does not decide
-// (a surface that is not opaque in front) and from the first hit on (mirrors, glass).
-#ifndef PRIMARY_RASTER
-#define PRIMARY_RASTER 0
-#endif
-// 1: count what the first segment did, for tests (the pass property primaryRasterStats).
-#ifndef PRIMARY_RASTER_STATS
-#define PRIMARY_RASTER_STATS 0
-#endif
-#if PRIMARY_RASTER
-import PrimaryVisibility;
-#endif
-
 // Input channels
-#if PRIMARY_RASTER
-Texture2D<uint2> gPrimaryID;
-#endif
-#if PRIMARY_RASTER_STATS
-// 0: pixels answered by the rasterized target (a triangle or nothing), 1: pixels it left to a ray,
-// 2: pixels whose triangle gave no usable hit and were traced instead, 3: rays after the first hit.
-RWStructuredBuffer<uint> gPrimaryStats;
-#endif
 
 // Output channels
 RWTexture2D<PackedHitInfo> gVBuffer;
@@ -160,32 +138,7 @@ struct FirstSmoothPass
         for (int i = 0; i < kMaxRecursionDepth; i++)
         {
             float rayT = 0;
-#if PRIMARY_RASTER
-            // The first segment: what the rasterizer saw at the pixel's centre. A ray only where it
-            // does not decide, or where its triangle gives no usable hit.
-            bool traceSegment = i > 0;
-            if (i == 0)
-            {
-                const uint2 id = gPrimaryID[pixel];
-                if (id.x == kPrimaryNothing) hit = HitInfo();
-                else if (id.x == kPrimaryTraceRay) traceSegment = true;
-                else traceSegment = !primaryRasterHit(id, ray, hit, rayT);
-#if PRIMARY_RASTER_STATS
-                uint old;
-                InterlockedAdd(gPrimaryStats[!traceSegment ? 0 : id.x == kPrimaryTraceRay ? 1 : 2], 1u, old);
-#endif
-            }
-#if PRIMARY_RASTER_STATS
-            else
-            {
-                uint old;
-                InterlockedAdd(gPrimaryStats[3], 1u, old);
-            }
-#endif
-            if (traceSegment) hit = sceneRayQuery.traceRay(ray, rayT, kRayFlags);
-#else
             hit = sceneRayQuery.traceRay(ray, rayT, kRayFlags);
-#endif
 
             // Miss: Write background color.
             if (!hit.isValid())

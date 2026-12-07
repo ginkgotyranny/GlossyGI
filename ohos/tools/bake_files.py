@@ -22,6 +22,8 @@ def runtime_files(bake):
             continue
         if p[0] == "pass":
             files.append(f"spirv/{p[1]}.spv")
+        elif p[0] == "rasterpass":
+            files += [f"spirv/{p[1]}.vs.spv", f"spirv/{p[1]}.ps.spv"]
         elif p[0] == "buffer" and p[4] == "1":
             files.append(f"data/buffer{p[1]}.bin")
         elif p[0] == "texture" and p[10] == "0":

@@ -76,9 +76,9 @@ Mogwai for this project, as far as the phone has it:
   grey where the phone has no bake with the table. The NeuralRadiosity section says which one runs
   (the desktop's "Diffuse GI: baked table, cell ..., ... MB" line), and *Diffuse Trains On Glossy* is
   grey with the table, where the diffuse network has nothing to train on.
-- The NeuralRadiosity section also says how the bake finds what a pixel sees: "Primary visibility:
-  rasterized" (the desktop's *Rasterize Primary Visibility*, on by default since 2026-12-06) or one
-  ray per pixel. It is fixed by the bake.
+- The NeuralRadiosity section also says where the bake's G-buffer comes from: "G-buffer: rasterized
+  (no ray per pixel; mirrors are glossy surfaces)" (the desktop's *Rasterize G-Buffer*, on by default
+  since 2026-12-06) or "one traced path per pixel". It is fixed by the bake.
 - A switch the bake cannot honour is grey: no animation in a static scene, no NEE switch without lights.
   The desktop's other panel entries change what Falcor compiles or allocates (ray counts, cluster
   reuse on or off, its mode and tunables) and need a new bake: a bake holds the render path Falcor

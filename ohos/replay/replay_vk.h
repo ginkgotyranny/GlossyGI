@@ -17,6 +17,7 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
@@ -123,6 +124,7 @@ struct DeviceOptions
 
 struct Device
 {
+    uint32_t maxColorAttachments = 0;
     VkInstance instance = VK_NULL_HANDLE;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
     VkDevice device = VK_NULL_HANDLE;
@@ -210,6 +212,7 @@ struct Device
         vkGetPhysicalDeviceProperties(physical, &properties);
         std::memcpy(name, properties.deviceName, sizeof(name));
         std::memcpy(maxGroupCount, properties.limits.maxComputeWorkGroupCount, sizeof(maxGroupCount));
+        maxColorAttachments = properties.limits.maxColorAttachments;
         vkGetPhysicalDeviceMemoryProperties(physical, &memory);
 
         // Everything the driver offers: the baked modules use 16-bit types and storage, ray queries,
@@ -221,6 +224,24 @@ struct Device
         VkPhysicalDeviceVulkan11Features v11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &v12};
         VkPhysicalDeviceFeatures2 features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &v11};
         vkGetPhysicalDeviceFeatures2(physical, &features);
+        // What a rasterized G-buffer needs of the device (NCR_REPLAY_CAPS=1 prints it).
+        if (const char* caps = std::getenv("NCR_REPLAY_CAPS"); caps && *caps == '1')
+        {
+            auto renderable = [&](VkFormat f) {
+                VkFormatProperties p;
+                vkGetPhysicalDeviceFormatProperties(physical, f, &p);
+                return (p.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
+            };
+            std::printf("caps: maxColorAttachments %u, maxFragmentOutputAttachments %u, maxVertexInputAttributes %u, maxDrawIndirectCount %u\n",
+                        properties.limits.maxColorAttachments, properties.limits.maxFragmentOutputAttachments, properties.limits.maxVertexInputAttributes,
+                        properties.limits.maxDrawIndirectCount);
+            std::printf("caps: colour attachment RGBA32F %d, RGBA16F %d, R32F %d, RGBA32UI %d, RG32UI %d, R32UI %d\n", renderable(VK_FORMAT_R32G32B32A32_SFLOAT),
+                        renderable(VK_FORMAT_R16G16B16A16_SFLOAT), renderable(VK_FORMAT_R32_SFLOAT), renderable(VK_FORMAT_R32G32B32A32_UINT),
+                        renderable(VK_FORMAT_R32G32_UINT), renderable(VK_FORMAT_R32_UINT));
+            const VkPhysicalDeviceFeatures& f = features.features;
+            std::printf("caps: geometryShader %u, fragmentStoresAndAtomics %u, multiDrawIndirect %u, drawIndirectFirstInstance %u, independentBlend %u, depthClamp %u\n",
+                        f.geometryShader, f.fragmentStoresAndAtomics, f.multiDrawIndirect, f.drawIndirectFirstInstance, f.independentBlend, f.depthClamp);
+        }
 
         uint32_t families = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(physical, &families, nullptr);
@@ -420,7 +441,7 @@ struct Device
         return ms;
     }
 
-    /// `attachment`: the image is also drawn into (the rasterized primary visibility target, replay_raster.h).
+    /// `attachment`: the image is also drawn into (a target of a baked raster pass, Bake::draw).
     Texture makeTexture(VkFormat format, uint32_t bytesPerPixel, uint32_t width, uint32_t height, uint32_t depth, uint32_t mips,
                         uint32_t layers, bool cube, bool storage, bool attachment = false) const
     {

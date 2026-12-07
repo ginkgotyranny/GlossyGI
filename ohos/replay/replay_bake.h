@@ -49,6 +49,14 @@ struct Pass
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
     double createMs = 0.0;
+    // A raster program (a vertex and a fragment module) that draws the scene into textures of the bake,
+    // instead of a compute module: Falcor's rasterized G-buffer (GBufferRaster.3d.slang).
+    bool raster = false;
+    std::map<std::string, uint32_t> inputs;   // vertex attribute -> location: pos, texC, instanceID
+    VkRenderPass renderPass = VK_NULL_HANDLE;
+    VkFramebuffer framebuffer = VK_NULL_HANDLE;
+    Buffer instanceIds;                       // 0, 1, 2, ...: the per-instance attribute a draw's first instance selects
+    uint32_t width = 0, height = 0, targetCount = 0;
 };
 
 /// One execution of a pass in the recorded frame.
@@ -61,6 +69,13 @@ struct Call
     std::vector<Element> elements;
     std::vector<VkDescriptorSet> sets;
     std::vector<VkDescriptorSet> altSets;            // the same with the ping-pong pairs swapped; empty if it binds none
+    std::vector<uint32_t> targets;                   // a draw of a raster pass: the textures it draws into, by SV_TARGET
+    std::vector<std::array<float, 4>> clears;        // and what each is cleared to before the draw
+    // How a draw uses the depth buffer the raster passes share: a depth pre-pass (no targets) clears it and
+    // writes the nearest surfaces, the G-buffer draw after it tests for an equal depth and writes none.
+    std::string depthFunc = "less";
+    bool depthWrite = true, depthClear = true;
+    uint32_t depthWidth = 0, depthHeight = 0;
     std::map<std::string, Buffer*> uniformBlocks;    // block path -> its buffer
 };
 
@@ -112,6 +127,12 @@ public:
     std::map<uint32_t, VkSampler> samplers;
     std::vector<Geometry> geometry;
     uint32_t vertexBuffer = UINT32_MAX, vertexStride = 0, indexBuffer = UINT32_MAX;
+    // The depth buffer of the raster passes (createRasterPipeline).
+    VkImage depthImage = VK_NULL_HANDLE;
+    VkDeviceMemory depthMemory = VK_NULL_HANDLE;
+    VkImageView depthView = VK_NULL_HANDLE;
+    VkFormat depthFormat = VK_FORMAT_UNDEFINED;
+    uint32_t depthWidth = 0, depthHeight = 0;
     std::vector<std::string> passOrder;
     std::map<std::string, Pass> passes;
     std::map<uint32_t, Call> calls;             // by step
@@ -133,9 +154,15 @@ public:
     {
         if (!dev.device) return;
         vkDeviceWaitIdle(dev.device);
+        if (depthView) vkDestroyImageView(dev.device, depthView, nullptr);
+        if (depthImage) vkDestroyImage(dev.device, depthImage, nullptr);
+        if (depthMemory) vkFreeMemory(dev.device, depthMemory, nullptr);
         for (auto& [name, p] : passes)
         {
             if (p.pipeline) vkDestroyPipeline(dev.device, p.pipeline, nullptr);
+            if (p.framebuffer) vkDestroyFramebuffer(dev.device, p.framebuffer, nullptr);
+            if (p.renderPass) vkDestroyRenderPass(dev.device, p.renderPass, nullptr);
+            if (p.instanceIds.buffer) dev.destroy(p.instanceIds);
             if (p.layout) vkDestroyPipelineLayout(dev.device, p.layout, nullptr);
             for (VkDescriptorSetLayout l : p.setLayouts) vkDestroyDescriptorSetLayout(dev.device, l, nullptr);
         }
@@ -618,6 +645,57 @@ private:
                 passOrder.push_back(p.name);
                 passes[p.name] = p;
             }
+            else if (kind == "rasterpass")
+            {
+                Pass p;
+                in >> p.name;
+                p.raster = true;
+                passOrder.push_back(p.name);
+                passes[p.name] = p;
+            }
+            else if (kind == "input")
+            {
+                std::string passName, attribute;
+                uint32_t location;
+                in >> passName >> location >> attribute;
+                passes[passName].inputs[attribute] = location;
+            }
+            else if (kind == "draw")
+            {
+                Call c;
+                in >> c.step >> c.pass;
+                c.dims[0] = c.dims[1] = c.dims[2] = 0;
+                c.batch = "-";
+                calls[c.step] = c;
+                Step s;
+                s.step = c.step;
+                s.isCall = true;
+                program.push_back(s);
+            }
+            else if (kind == "depth")
+            {
+                uint32_t step;
+                in >> step;
+                Call& c = calls[step];
+                int write = 1, clear = 1;
+                in >> c.depthFunc >> write >> clear >> c.depthWidth >> c.depthHeight;
+                c.depthWrite = write != 0;
+                c.depthClear = clear != 0;
+            }
+            else if (kind == "target")
+            {
+                uint32_t step, index, texture;
+                std::array<float, 4> clear = {};
+                in >> step >> index >> texture >> clear[0] >> clear[1] >> clear[2] >> clear[3];
+                Call& c = calls[step];
+                if (c.targets.size() <= index)
+                {
+                    c.targets.resize(index + 1, UINT32_MAX);
+                    c.clears.resize(index + 1);
+                }
+                c.targets[index] = texture;
+                c.clears[index] = clear;
+            }
             else if (kind == "binding")
             {
                 std::string passName;
@@ -697,8 +775,10 @@ private:
 
     void createResources()
     {
-        // Every storage buffer can also feed an acceleration structure build and be copied.
+        // Every storage buffer can also feed an acceleration structure build, be copied, and be bound as
+        // vertices or indices of a draw (the scene's are: Bake::draw; without the usage the Maleoon loses the device).
         const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                         VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                                          VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
         size_t loadedBytes = 0, scratchBytes = 0;
         for (auto& [id, b] : buffers)
@@ -726,9 +806,10 @@ private:
         size_t textureBytes = 0;
         for (auto& [id, t] : textures)
         {
-            // The rasterized primary visibility target is drawn into by the runtime (replay_raster.h).
-            const auto primary = namedTextures.find("primary.id");
-            const bool attachment = primary != namedTextures.end() && primary->second == id;
+            // What a raster pass draws into is a colour attachment as well.
+            bool attachment = false;
+            for (const auto& [step, c] : calls)
+                attachment = attachment || std::find(c.targets.begin(), c.targets.end(), id) != c.targets.end();
             Texture created = dev.makeTexture(t.format, t.bytesPerPixel, t.width, t.height, t.depth, t.mips, t.layers, t.cube, t.storage, attachment);
             if (t.storage || textureKept[id])
             {
@@ -947,7 +1028,10 @@ private:
             {
                 std::vector<VkDescriptorSetLayoutBinding> layoutBindings;
                 for (const Binding& b : p.bindings)
-                    if (b.set == set) layoutBindings.push_back({b.binding, b.type, b.count, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+                    if (b.set == set)
+                        layoutBindings.push_back({b.binding, b.type, b.count,
+                                                  p.raster ? VkShaderStageFlags(VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT)
+                                                           : VkShaderStageFlags(VK_SHADER_STAGE_COMPUTE_BIT), nullptr});
                 VkDescriptorSetLayoutCreateInfo sl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
                 sl.bindingCount = (uint32_t)layoutBindings.size();
                 sl.pBindings = layoutBindings.data();
@@ -958,6 +1042,14 @@ private:
             pl.pSetLayouts = p.setLayouts.data();
             VK_CHECK(vkCreatePipelineLayout(dev.device, &pl, nullptr, &p.layout));
 
+            if (p.raster)
+            {
+                const auto start = std::chrono::steady_clock::now();
+                createRasterPipeline(p);
+                p.createMs = msSince(start);
+                totalMs += p.createMs;
+                continue;
+            }
             const std::vector<char> code = readFile(dir + "/spirv/" + name + ".spv");
             VkShaderModuleCreateInfo sm = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
             sm.codeSize = code.size();
@@ -998,6 +1090,269 @@ private:
         std::printf("pipelines: %zu passes created in %.0f ms; %zu calls in the recorded frame\n", passOrder.size(), totalMs, calls.size());
     }
 
+    /// The graphics pipeline of a baked raster pass, with the render pass and framebuffer of the textures
+    /// its draw was recorded with. The vertex stage reads Falcor's vertex layout: per vertex the scene's
+    /// packed vertices (position at byte 0, texture coordinate at byte 24), per instance the geometry
+    /// instance's id, which a draw selects with its first instance.
+    void createRasterPipeline(Pass& p)
+    {
+        const Call* draw = nullptr;
+        for (const auto& [step, c] : calls)
+            if (c.pass == p.name) draw = &c;
+        if (!draw) fail(p.name + ": the bake records no draw for this raster pass");
+        if (vertexBuffer == UINT32_MAX) fail(p.name + ": the bake has no scene vertices to draw");
+        p.targetCount = (uint32_t)draw->targets.size();   // none: a depth pre-pass
+        p.width = draw->depthWidth;
+        p.height = draw->depthHeight;
+        if (p.targetCount > dev.maxColorAttachments)
+            fail(format("%s draws into %u targets, the device has %u colour attachments", p.name.c_str(), p.targetCount, dev.maxColorAttachments));
+        std::vector<VkImageView> views;
+        std::vector<VkAttachmentDescription> attachments;
+        std::vector<VkAttachmentReference> colorRefs;
+        for (uint32_t i = 0; i < p.targetCount; i++)
+        {
+            if (draw->targets[i] == UINT32_MAX) fail(format("%s: no texture recorded for target %u", p.name.c_str(), i));
+            const Texture& t = textures.at(draw->targets[i]);
+            p.width = t.width;
+            p.height = t.height;
+            views.push_back(t.storageView);
+            // A target stays in GENERAL, the layout the compute passes read and write it in.
+            VkAttachmentDescription a = {};
+            a.format = t.format;
+            a.samples = VK_SAMPLE_COUNT_1_BIT;
+            a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            a.initialLayout = a.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+            attachments.push_back(a);
+            colorRefs.push_back({i, VK_IMAGE_LAYOUT_GENERAL});
+        }
+
+        if (p.width == 0 || p.height == 0) fail(p.name + ": the bake records no size for this raster pass");
+
+        // One depth buffer for all raster passes of the bake: a draw either clears it or goes on from what
+        // the draw before it left (the G-buffer draw after the depth pre-pass).
+        if (!depthImage)
+        {
+            for (VkFormat candidate : {VK_FORMAT_D32_SFLOAT, VK_FORMAT_X8_D24_UNORM_PACK32, VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D16_UNORM})
+            {
+                VkFormatProperties properties;
+                vkGetPhysicalDeviceFormatProperties(dev.physical, candidate, &properties);
+                if (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)
+                {
+                    depthFormat = candidate;
+                    break;
+                }
+            }
+            if (depthFormat == VK_FORMAT_UNDEFINED) fail(p.name + ": the device has no depth format");
+            VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            ici.imageType = VK_IMAGE_TYPE_2D;
+            ici.format = depthFormat;
+            ici.extent = {p.width, p.height, 1};
+            ici.mipLevels = ici.arrayLayers = 1;
+            ici.samples = VK_SAMPLE_COUNT_1_BIT;
+            ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+            ici.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+            VK_CHECK(vkCreateImage(dev.device, &ici, nullptr, &depthImage));
+            VkMemoryRequirements requirements;
+            vkGetImageMemoryRequirements(dev.device, depthImage, &requirements);
+            VkMemoryAllocateInfo allocate = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            allocate.allocationSize = requirements.size;
+            allocate.memoryTypeIndex = dev.memoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            VK_CHECK(vkAllocateMemory(dev.device, &allocate, nullptr, &depthMemory));
+            VK_CHECK(vkBindImageMemory(dev.device, depthImage, depthMemory, 0));
+            VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            vi.image = depthImage;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = depthFormat;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+            VK_CHECK(vkCreateImageView(dev.device, &vi, nullptr, &depthView));
+            depthWidth = p.width;
+            depthHeight = p.height;
+        }
+        if (depthWidth != p.width || depthHeight != p.height)
+            fail(format("%s draws %ux%u pixels, the bake's depth buffer has %ux%u", p.name.c_str(), p.width, p.height, depthWidth, depthHeight));
+        views.push_back(depthView);
+        VkAttachmentDescription depthAttachment = {};
+        depthAttachment.format = depthFormat;
+        depthAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
+        depthAttachment.loadOp = draw->depthClear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        depthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        depthAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        depthAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        depthAttachment.initialLayout = draw->depthClear ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        depthAttachment.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        attachments.push_back(depthAttachment);
+        const VkAttachmentReference depthRef = {p.targetCount, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+
+        VkSubpassDescription subpass = {};
+        subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subpass.colorAttachmentCount = p.targetCount;
+        subpass.pColorAttachments = p.targetCount ? colorRefs.data() : nullptr;
+        subpass.pDepthStencilAttachment = &depthRef;
+        // Compute passes and copies touch the targets before the draw, and compute passes read them after it;
+        // the depth buffer goes from one raster pass to the next.
+        const VkPipelineStageFlags depthStages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        const VkAccessFlags depthAccess = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        VkSubpassDependency dependencies[2] = {};
+        dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+        dependencies[0].dstSubpass = 0;
+        dependencies[0].srcStageMask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | depthStages;
+        dependencies[0].dstStageMask = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                       VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dependencies[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                                        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        dependencies[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | depthAccess;
+        dependencies[1].srcSubpass = 0;
+        dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+        dependencies[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | depthStages;
+        dependencies[1].dstStageMask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | depthStages;
+        dependencies[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        dependencies[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | depthAccess;
+        VkRenderPassCreateInfo rp = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+        rp.attachmentCount = (uint32_t)attachments.size();
+        rp.pAttachments = attachments.data();
+        rp.subpassCount = 1;
+        rp.pSubpasses = &subpass;
+        rp.dependencyCount = 2;
+        rp.pDependencies = dependencies;
+        VK_CHECK(vkCreateRenderPass(dev.device, &rp, nullptr, &p.renderPass));
+        VkFramebufferCreateInfo fb = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+        fb.renderPass = p.renderPass;
+        fb.attachmentCount = (uint32_t)views.size();
+        fb.pAttachments = views.data();
+        fb.width = p.width;
+        fb.height = p.height;
+        fb.layers = 1;
+        VK_CHECK(vkCreateFramebuffer(dev.device, &fb, nullptr, &p.framebuffer));
+
+        // The geometry instance ids, one per instance: a draw's first instance picks its own.
+        uint32_t maxId = 0;
+        for (const Geometry& g : geometry) maxId = std::max(maxId, g.id);
+        p.instanceIds = dev.makeBuffer((VkDeviceSize)(maxId + 1) * 4, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, true);
+        for (uint32_t i = 0; i <= maxId; i++) p.instanceIds.as<uint32_t>()[i] = i;
+
+        VkShaderModule modules[2];
+        const char* stages[2] = {".vs.spv", ".ps.spv"};
+        for (int i = 0; i < 2; i++)
+        {
+            const std::vector<char> code = readFile(dir + "/spirv/" + p.name + stages[i]);
+            VkShaderModuleCreateInfo sm = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            sm.codeSize = code.size();
+            sm.pCode = reinterpret_cast<const uint32_t*>(code.data());
+            VK_CHECK(vkCreateShaderModule(dev.device, &sm, nullptr, &modules[i]));
+        }
+        const VkPipelineShaderStageCreateInfo stageInfos[2] = {
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, modules[0], "main", nullptr},
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, modules[1], "main", nullptr}};
+        // Falcor's PackedStaticVertexData: position (3 floats), packed normal and tangent (3 floats), texture coordinate (2 floats).
+        const VkVertexInputBindingDescription vertexBindings[2] = {{0, vertexStride, VK_VERTEX_INPUT_RATE_VERTEX}, {1, 4, VK_VERTEX_INPUT_RATE_INSTANCE}};
+        std::vector<VkVertexInputAttributeDescription> vertexAttributes;
+        for (const auto& [attribute, location] : p.inputs)
+        {
+            if (attribute == "pos") vertexAttributes.push_back({location, 0, VK_FORMAT_R32G32B32_SFLOAT, 0});
+            else if (attribute == "packedNormalTangentCurveRadius") vertexAttributes.push_back({location, 0, VK_FORMAT_R32G32B32_SFLOAT, 12});
+            else if (attribute == "texC") vertexAttributes.push_back({location, 0, VK_FORMAT_R32G32_SFLOAT, 24});
+            else if (attribute == "instanceID") vertexAttributes.push_back({location, 1, VK_FORMAT_R32_UINT, 0});
+            else fail(p.name + ": the vertex stage reads an attribute the runtime does not know: " + attribute);
+        }
+        VkPipelineVertexInputStateCreateInfo vertexInput = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        vertexInput.vertexBindingDescriptionCount = 2;
+        vertexInput.pVertexBindingDescriptions = vertexBindings;
+        vertexInput.vertexAttributeDescriptionCount = (uint32_t)vertexAttributes.size();
+        vertexInput.pVertexAttributeDescriptions = vertexAttributes.data();
+        VkPipelineInputAssemblyStateCreateInfo assembly = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+        assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        // Falcor's clip space has y up, Vulkan's framebuffer y down: the viewport is flipped, as Falcor's Vulkan backend does.
+        const VkViewport viewport = {0.0f, (float)p.height, (float)p.width, -(float)p.height, 0.0f, 1.0f};
+        const VkRect2D scissor = {{0, 0}, {p.width, p.height}};
+        VkPipelineViewportStateCreateInfo viewports = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        viewports.viewportCount = 1;
+        viewports.pViewports = &viewport;
+        viewports.scissorCount = 1;
+        viewports.pScissors = &scissor;
+        // No culling: the pass's default (a ray hits either side); its forced cull modes are not baked for the phone.
+        VkPipelineRasterizationStateCreateInfo rasterization = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        rasterization.polygonMode = VK_POLYGON_MODE_FILL;
+        rasterization.cullMode = VK_CULL_MODE_NONE;
+        rasterization.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rasterization.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo multisample = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        // As Falcor drew it: "less" with depth writes finds the nearest surface (of two in one place, the one
+        // drawn first), "equal" without them shades the surface a pre-pass found.
+        if (draw->depthFunc != "less" && draw->depthFunc != "equal") fail(p.name + ": depth test the runtime does not know: " + draw->depthFunc);
+        VkPipelineDepthStencilStateCreateInfo depthState = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        depthState.depthTestEnable = VK_TRUE;
+        depthState.depthWriteEnable = draw->depthWrite ? VK_TRUE : VK_FALSE;
+        depthState.depthCompareOp = draw->depthFunc == "equal" ? VK_COMPARE_OP_EQUAL : VK_COMPARE_OP_LESS;
+        VkPipelineColorBlendAttachmentState blendAttachment = {};
+        blendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        const std::vector<VkPipelineColorBlendAttachmentState> blendAttachments(p.targetCount, blendAttachment);
+        VkPipelineColorBlendStateCreateInfo blend = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        blend.attachmentCount = p.targetCount;
+        blend.pAttachments = p.targetCount ? blendAttachments.data() : nullptr;
+        VkGraphicsPipelineCreateInfo ci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        ci.stageCount = 2;
+        ci.pStages = stageInfos;
+        ci.pVertexInputState = &vertexInput;
+        ci.pInputAssemblyState = &assembly;
+        ci.pViewportState = &viewports;
+        ci.pRasterizationState = &rasterization;
+        ci.pMultisampleState = &multisample;
+        ci.pDepthStencilState = &depthState;
+        ci.pColorBlendState = &blend;
+        ci.layout = p.layout;
+        ci.renderPass = p.renderPass;
+        VK_CHECK(vkCreateGraphicsPipelines(dev.device, VK_NULL_HANDLE, 1, &ci, nullptr, &p.pipeline));
+        for (VkShaderModule m : modules) vkDestroyShaderModule(dev.device, m, nullptr);
+    }
+
+public:
+    /// One draw of a baked raster pass: every geometry instance of the bake, as the scene's buffers have
+    /// it now (the vertex stage takes the world matrices and the camera from the scene's block).
+    void draw(VkCommandBuffer cb, Call& c)
+    {
+        Pass& p = passes.at(c.pass);
+        // What a pixel without a surface holds, per target. An integer target is cleared to zero ("nothing
+        // drawn here"), which is the same bits either way.
+        std::vector<VkClearValue> clears(p.targetCount + 1);
+        for (uint32_t i = 0; i < p.targetCount && i < c.clears.size(); i++)
+            for (int k = 0; k < 4; k++) clears[i].color.float32[k] = c.clears[i][k];
+        clears[p.targetCount].depthStencil = {1.0f, 0};
+        VkRenderPassBeginInfo begin = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        begin.renderPass = p.renderPass;
+        begin.framebuffer = p.framebuffer;
+        begin.renderArea = {{0, 0}, {p.width, p.height}};
+        begin.clearValueCount = (uint32_t)clears.size();
+        begin.pClearValues = clears.data();
+        vkCmdBeginRenderPass(cb, &begin, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p.pipeline);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout, 0, (uint32_t)c.sets.size(), c.sets.data(), 0, nullptr);
+        const VkBuffer vertexBuffers[2] = {buffers.at(vertexBuffer).buffer, p.instanceIds.buffer};
+        const VkDeviceSize offsets[2] = {0, 0};
+        vkCmdBindVertexBuffers(cb, 0, 2, vertexBuffers, offsets);
+        int boundIndexType = -1;
+        for (const Geometry& g : geometry)
+        {
+            if (g.indexCount == 0)
+            {
+                vkCmdDraw(cb, g.vertexCount, 1, g.vbOffset, g.id);
+                continue;
+            }
+            // 16-bit indices lie two to a 32-bit word of the scene's index buffer; ibOffset counts words.
+            if (boundIndexType != (int)g.index16)
+            {
+                vkCmdBindIndexBuffer(cb, buffers.at(indexBuffer).buffer, 0, g.index16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+                boundIndexType = (int)g.index16;
+            }
+            vkCmdDrawIndexed(cb, g.indexCount, 1, g.index16 ? g.ibOffset * 2 : g.ibOffset, (int32_t)g.vbOffset, g.id);
+        }
+        vkCmdEndRenderPass(cb);
+    }
+
+private:
     /// `swapped`: a buffer of a ping-pong pair is replaced by its partner.
     void writeDescriptors(Pass& p, Call& c, const std::vector<VkDescriptorSet>& sets, bool swapped)
     {

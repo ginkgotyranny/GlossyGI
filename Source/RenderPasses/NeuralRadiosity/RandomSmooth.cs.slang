@@ -62,6 +62,10 @@ RWStructuredBuffer<uint> specSrc;
 #ifndef DIFFUSE_CACHE
 #define DIFFUSE_CACHE 0
 #endif
+// 1: mirrors and glass are surfaces training samples can lie on (the rasterized G-buffer stops at them).
+#ifndef DELTA_AS_GLOSSY
+#define DELTA_AS_GLOSSY 0
+#endif
 
 
 struct RandomSmooth
@@ -76,6 +80,7 @@ struct RandomSmooth
     static const uint kRandomBase = 2654435761u;
     static const float kRSRRProb = RS_RR_PROB;
     static const bool kRandomWi = RS_RANDOM_WI;
+    static const bool kDeltaAsGlossy = DELTA_AS_GLOSSY;
 
     uint batchSize = 0;
     uint batchCount = 0;
@@ -188,7 +193,9 @@ struct RandomSmooth
                     resample = true;
                 }
                 // Sample next ray segment for delta specular or RR is active.
-                else if (sd.mtl.isDeltaSpecular() || sampleNext1D(path.sg) >= kRSRRProb)
+                // With the rasterized G-buffer (DELTA_AS_GLOSSY) a mirror is a surface like any other:
+                // the render shades it with the specular network, so samples have to land on it too.
+                else if ((!kDeltaAsGlossy && sd.mtl.isDeltaSpecular()) || sampleNext1D(path.sg) >= kRSRRProb)
                 {
                     // Sample next ray segment.
                     BSDFSample result = {};

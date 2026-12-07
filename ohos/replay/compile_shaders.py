@@ -26,8 +26,6 @@ SHADERS = [
     ("GridOptimizer", "GridOptimizer.cs.slang", []),
     ("PrefixSum", "PrefixSum.cs.slang", []),
     ("Display", "Display.cs.slang", []),
-    ("PrimaryRasterVS", "PrimaryRaster.slang", [], "vsMain", "vertex"),
-    ("PrimaryRasterPS", "PrimaryRaster.slang", [], "psMain", "fragment"),
 ]
 
 

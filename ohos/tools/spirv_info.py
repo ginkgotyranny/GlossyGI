@@ -41,7 +41,7 @@ def reflect(path):
         raw = b"".join(struct.pack("<I", w) for w in args)
         return raw.split(b"\0", 1)[0].decode("utf-8", "replace")
 
-    capabilities, extensions, names, decorations, types, constants, variables = [], [], {}, {}, {}, {}, []
+    capabilities, extensions, names, decorations, types, constants, variables, stage_inputs = [], [], {}, {}, {}, {}, [], []
     i = 5
     while i < len(words):
         opcode, count = words[i] & 0xffff, words[i] >> 16
@@ -75,6 +75,8 @@ def reflect(path):
         elif opcode == 59:      # OpVariable: type, id, storage class
             if args[2] in STORAGE_CLASSES:
                 variables.append((args[1], args[0], args[2]))
+            elif args[2] == 1:   # Input: a vertex attribute or an interpolant
+                stage_inputs.append(args[1])
         i += count
 
     bindings = []
@@ -103,7 +105,9 @@ def reflect(path):
         bindings.append({"name": names.get(var, f"%{var}"), "set": d.get(34), "binding": d.get(33),
                          "descriptor": descriptor, "count": count})
     bindings.sort(key=lambda b: (b["set"] if b["set"] is not None else -1, b["binding"] if b["binding"] is not None else -1))
-    return {"version": version, "capabilities": capabilities, "extensions": extensions, "bindings": bindings}
+    # The inputs of the stage that have a location (not the built-ins): name and location.
+    inputs = [{"name": names.get(v, f"%{v}"), "location": decorations[v][30]} for v in stage_inputs if 30 in decorations.get(v, {})]
+    return {"version": version, "capabilities": capabilities, "extensions": extensions, "bindings": bindings, "inputs": inputs}
 
 
 def main():

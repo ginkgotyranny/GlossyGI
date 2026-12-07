@@ -43,7 +43,6 @@ ohos/probes/gpu/               on-device probe: hash grids in compute, ray query
 ohos/replay/ncr_runtime.*      the runtime: runs the frames of a bake on any Vulkan device (PC and phone), rendering and
                                training, the MLPs on the NPU (phone) or on the CPU; shared by the replayer and the app
 ohos/replay/ncr_replay.cpp     the replayer, the runtime's command-line front end (Windows: build_pc.bat; phone: run_device.sh)
-ohos/replay/replay_raster.h    the runtime's own draw of the primary visibility target (what each pixel sees, without a ray)
 ohos/replay/shaders/           the runtime's own compute shaders; compile_shaders.py is their one list
 ohos/tools/spirv_info.py       capabilities and bindings of a SPIR-V module (and .layout files for the probe)
 ohos/tools/bake_check.py       resolves every SPIR-V binding of a bake to the resource the bake recorded for it
@@ -671,54 +670,93 @@ name>` picks one). (2) sibenik's camera path passes through geometry for two sam
 (samples 938 and 939 of 960): those frames are black in Falcor as well, and on the phone they take
 22 ms because nothing is shaded or trained.
 
-### Primary visibility by rasterization (2026-12-06)
+### The G-buffer by rasterization (2026-12-06)
 
-The desktop pass no longer traces one ray per pixel to find what the pixel sees (`CLAUDE.md`,
-"Primary visibility by rasterization"; pass property `primaryRaster`, default on): one draw of the
-scene writes, per pixel, the geometry instance and the triangle at the pixel's centre into an integer
-target, and FirstSmoothPass reads that for the first segment of its path. It still traces where the
-target does not decide (a surface that is not opaque in front: sponza's leaves and chains) and from
-the first hit on (mirrors, glass). The goal is the ray count, not the frame time.
+Falcor finds what a pixel shows by tracing; a phone renderer draws it. Since 2026-12-06 the desktop
+pass does the latter (`CLAUDE.md`, "The G-buffer by rasterization"; pass property `primaryRaster`,
+default on, `False` is the pass as it was): FirstSmoothPass, which traced a path per pixel, is
+replaced by two draws of the scene and a small compute pass, and no ray is traced for the G-buffer.
 
-On the phone the target is drawn by the runtime, not by a baked pass (`replay_raster.h`,
-`shaders/PrimaryRaster.slang`): Falcor's raster pipeline (vertex layouts, indirect draws, the material
-system in the pixel shader) would have been a second machinery to bake and replay, and its pixel
-shader needs `SV_PrimitiveID`, a geometry-shader feature on Vulkan. What the runtime needs it has:
+| Pass | What it does |
+|---|---|
+| `GBufferDepth` (draw; `GBufferRaster.3d.slang`, `vsMain` + `psDepth`) | depth only, with the alpha test: the nearest surface per pixel |
+| `GBufferRaster` (draw; `vsMain` + `psMain`, depth test Equal, no depth write) | for that surface, into eight targets: colour before the networks, hit record, position, normal, albedo, roughness, primary position, active flag; with `diffuseGI` = `baked` also the table lookup of a rough pixel |
+| `GBufferFinish` (compute) | the sky's colour, the view direction, the diffuse and specular masks; copies the drawn colour into `gColor` |
 
-| What | In Falcor | In the runtime |
+One thing FirstSmoothPass did is gone on purpose (the user's decision): it followed a mirror or a
+pane of glass and shaded what was seen in it. Now a mirror is a glossy surface the specular network
+answers for, what lies behind glass is not seen, and the training samples follow (`DELTA_AS_GLOSSY`
+in RandomSmooth). Per 1280x720 frame that was 0-177,000 pixels (bathroom2's mirrors 10.6% on average
+over eight views, living-room 2.6%, veach-ajar's glass teapot 1.1%, the other seven scenes under
+0.3%). bathroom2's mirrors now show a blurred reflection.
+
+The first version of that day (commit `6bad2bd8`) drew only an instance / triangle id per pixel, by
+a draw of the runtime's own, and kept FirstSmoothPass for everything else; it is gone (host step
+`rasterprimary`, `replay_raster.h`): a bake of that commit does not run in this runtime.
+
+**How a draw gets to the phone.** Like a compute pass: Falcor's compiled modules, replayed.
+
+| What | In the bake (`BakeExport.cpp`, `Baker::draw`) | In the runtime (`replay_bake.h`) |
 |---|---|---|
-| The draw | `Scene::rasterize` with `PrimaryRaster.3d.slang`, before FirstSmoothPass | host step `rasterprimary`, recorded there: one draw per geometry instance of the bake, in a render pass of the runtime's own |
-| Vertices | Falcor's vertex layout | none: the vertex shader takes the triangle and corner from `gl_VertexIndex` and reads the scene's index and vertex buffers, which the bake already holds, as storage buffers (16-bit indices two to a word) |
-| Which triangle a fragment belongs to | `SV_PrimitiveID` | a flat interpolant, `gl_VertexIndex / 3` |
-| Where on the triangle | not stored: FirstSmoothPass intersects the pixel's ray with the triangle's plane (`PrimaryVisibility.slang`), in the baked SPIR-V | the same code |
-| Transforms and camera | the scene's world matrices, `camera.getViewProj()` | the instances' transforms the track moves (`geometryTransforms`), `camera.data.viewProjMat` from the scene's block, y flipped for Vulkan's framebuffer |
-| Surfaces that are not opaque | the pixel shader writes "trace this pixel" where the material's alpha mode is not opaque | the bake's `opaque` flag per geometry, the one the acceleration structure is built with |
-| The target | a texture of the pass, bound to FirstSmoothPass as `gPrimaryID` (RG32Uint) | the bake names it (`namedtexture primary.id`); it is created as a colour attachment as well; depth buffer of the runtime's own |
+| The program | `rasterpass <Pass>`, `spirv/<Pass>.vs.spv` and `.ps.spv`; `bake_pack.py` merges the two modules' bindings and writes `input <Pass> <location> <attribute>` for the vertex stage | `createRasterPipeline`: a graphics pipeline with descriptor sets as for a compute pass |
+| The draw | `draw <step> <Pass>` in the recorded frame, with everything it had bound | `Bake::draw`: one `vkCmdDrawIndexed` per geometry instance of the bake, the first instance selecting its id |
+| Vertices | Falcor's layout: position, packed normal / tangent, texture coordinate; per instance the geometry instance id | the scene's vertex buffer as binding 0 (stride 32), a buffer of 0, 1, 2, ... at instance rate as binding 1; 16-bit indices lie two to a word of the index buffer |
+| Targets | `target <step> <index> <texture> <r> <g> <b> <a>`: the texture per `SV_TARGET` and what it is cleared to | colour attachments in the layout the compute passes use (GENERAL), cleared to those values |
+| Depth | `depth <step> less|equal <write> <clear> <width> <height>` | one depth buffer for all raster passes; a draw clears it or goes on from the draw before |
+| Transforms and camera | the scene's block and buffers, as bound | the same buffers the track animates; the viewport is flipped as Falcor's Vulkan backend does |
+| Which triangle | `SV_PrimitiveID` | the same module (the Maleoon has the geometry-shader feature it needs) |
 
-A bake made before 2026-12-06, or with `--props "{'primaryRaster': False}"`, has no such step and
-runs as before.
+`bake_pack.py` repairs the raster modules for the phone: the ray tracing capability Slang declares
+for any module that imports the scene is removed (driver behaviour 5 below), and the vertex stage's
+position is decorated `Invariant`, so that the G-buffer draw computes the depth the pre-pass wrote
+to the bit.
 
-Checked (`ohos/_build/s7`), 640x360, online training from a fresh model, the project's defaults:
+**Two things the phone taught** (`ohos/_build/s7`):
+
+1. *No compute pass may write a texture a draw renders into* (driver behaviour 6 below). The first
+   version drew the pixel's colour into `gColor`, which ResolvePass multiplies by the networks'
+   answers; from the second frame on the phone kept the old product in every 8x8 block the draw
+   left unchanged. Hence the colour target of its own and the per-target clear values.
+2. *Without a depth pre-pass the draw is slow.* The alpha test's `discard` in the G-buffer's
+   fragment stage keeps the GPU from rejecting hidden fragments before they are shaded, so every
+   fragment the triangles cover evaluated its material and, with the table, looked it up: sponza
+   68.5 ms a frame for the draw. With the pre-pass and the depth test Equal: 4.3 + 19.1 ms.
+
+**Checked**, 640x360, online training from a fresh model, 61 frames against Falcor's frame 60:
 
 | | PC runtime (the GPU Falcor ran on) | Phone (Maleoon 955, MLPs on the NPU) |
 |---|---|---|
-| bathroom static, frame 0: the target against Falcor's | identical (0 of 460,800 values) | 9 values differ |
-| the same: G-buffer | identical, counts equal | same triangle in 99.995% of the pixels (99.999% with one ray per pixel) |
-| living-room anim (objects move, camera on its path), 61 frames against Falcor's frame 60: the target | identical | 10 values differ; same triangle 99.996%; image 47.0 dB |
-| sponza anim (leaves and chains are not opaque), the same: the target | 4 values differ | 68 values differ; same triangle 99.980%; image 43.2 dB |
-| Frame, bathroom static, 60 frames with every pass submitted on its own | | PrimaryRaster 4.25 ms (852 draws, 591,288 triangles), FirstSmoothPass 3.11 ms (3.05 ms with rays); frame 322 ms against 319 ms |
+| living-room anim (objects move, camera on its path; network): hit records | 12 of 921,600 values differ | same triangle in 99.996% of the pixels |
+| the same: image | 50.9 dB | 48.0 dB |
+| sponza anim with the table (alpha-tested leaves and chains): hit records | 48 values differ | same triangle in 99.983% |
+| the same: image | 46.4 dB | 44.9 dB |
 
-So on the phone the 230,400 primary rays of a frame are gone (in sponza the pixels behind its
-alpha-tested geometry keep theirs), the picture is the same, and the frame is about 4 ms longer:
-the phone's ray queries were cheap for these rays, and the draw is not free. The draw has not been
-tuned (one draw and 128 bytes of push constants per geometry instance).
+The few values the PC runtime differs in are surfaces lying in one place: with the depth test Equal
+both are shaded and the one drawn later stays, and the runtime draws in another order than Falcor.
 
-The absolute times of that day are about a fifth above those of 2026-12-05 in either mode (the app:
-bathroom with the network 298 ms where it was 243 ms). That is the phone, not this change: the
-runtime of the commit before, run on the one-ray-per-pixel bake right before the new one, took
-360 ms a frame, the new runtime 354 ms on the same bake and 360 ms on the rasterizing one (31
-frames each, after an hour of continuous runs; the cause was not looked into). The app ran seven of
-the twenty-five new bakes without an error, the pictures as before (`ohos/_build/s7/tour_sheet.jpeg`).
+**Time on the phone** (the same runs; per pass from 31 frames with every pass submitted on its
+own, which adds a millisecond or two to each; rays = a bake with `--props "{'primaryRaster': False}"`
+run right after):
+
+| Scene | GBufferDepth + GBufferRaster + GBufferFinish | FirstSmoothPass (rays) | Frame, raster / rays |
+|---|---|---|---|
+| bathroom static, network (591,288 triangles, 852 instances) | 3.6 + 5.3 + 2.5 = 11.4 ms | 4.0 ms | 371.9 / 361.3 ms |
+| living-room anim, network (143,163 triangles, 65 instances) | 3.9 + 3.2 + 1.9 = 9.1 ms | 5.4 ms | 358.8 / 343.8 ms |
+| sponza anim, table (555,501 triangles, 27 instances) | 4.7 + 21.0 + 3.3 = 29.0 ms | 18.1 ms | 247.1 / 239.3 ms |
+
+So the rasterized G-buffer traces no ray and is not faster: 4 to 11 ms more per frame than the ray
+path it replaces. The phone's ray queries were cheap for primary rays; two draws of the whole scene
+and eight 32-bit float targets are not free. Not tuned: one draw call per geometry instance, the
+finishing pass as a pass of its own, the targets' formats. (The absolute frame times of that day
+are well above those of 2026-12-05 in either mode: the phone had been running for hours.)
+
+All twenty-five scenes were baked again and pushed, and the app ran fifteen of them without an error:
+the ten with the table (117-215 ms a frame) and five with the network (223-280 ms); the pictures
+are as before except for the mirrors (`ohos/_build/s7b/tour_sheet.jpeg`).
+
+When all twenty-five scenes were baked again, one bake crashed in Falcor (bathroom anim, access
+violation in the baked frame, no dump); the same bake ran five times afterwards without a fault.
+Not explained.
 
 ### After a change of `NCRConfig.h`
 
@@ -1037,6 +1075,30 @@ reproduced by `ohos/probes/gpu`.
    place and applies the factor afterwards; the same picture on the desktop, no black pixel on the
    phone.
 
+5. **A raster stage whose module declares the `RayTracingKHR` capability loses the device at the first
+   draw** (2026-12-06; `VK_ERROR_DEVICE_LOST`, the pipeline itself is created without an error). Slang
+   declares the capability for any module that imports Falcor's scene, whose block has an acceleration
+   structure among its members, whether the stage touches one or not. Found by taking things out of
+   the draw one at a time: no draw at all runs, one geometry fails, a fragment stage that writes
+   constants fails, a vertex stage without the scene runs, and the baked vertex stage with only the
+   capability removed runs. `spirv_fix.strip_unused_ray_tracing`, run by `bake_pack.py` on raster
+   modules, removes the ray tracing capabilities and extensions from a module that has neither an
+   acceleration structure nor a ray query type. (The scene's buffers also need the vertex and index
+   buffer usage flags for a draw; the PC's driver did not mind their absence.)
+6. **A block of 8x8 pixels of a render target is not stored again when the draw leaves in it what
+   the draw before left** (2026-12-06; what Arm calls transaction elimination). That is only right
+   if nothing else writes the texture in between, and the first rasterized G-buffer drew the pixel's
+   colour straight into `gColor`, which ResolvePass then multiplies by the networks' answers. The
+   draw gives every glossy pixel the colour 1, frame after frame, so from the second frame on its
+   blocks kept the previous frame's resolved colour and the answers multiplied up: a single frame
+   was right, 61 frames were not (sponza: glossy pixels at 0.19 of their brightness; living-room:
+   values up to 1e5), and the PC runtime was right on the same bake. Seen in the numbers: after two
+   frames without training, 82% of the pixels that were glossy in both frames were wrong and 4% of
+   those that had just become glossy; all pixels of an 8x8 block glossy in both frames: 99.99%
+   wrong. Rule: **no compute pass writes a texture a draw renders into.** The pass now draws the
+   colour into a texture of its own, which GBufferFinish copies into `gColor`, and clears each
+   target to what a pixel without a surface must hold instead of completing it in a compute pass.
+
 A 16-bit index load at a byte offset that is not a multiple of four, as Falcor does for every odd
 triangle, was suspected first and is fine (test `load16`).
 
@@ -1063,6 +1125,7 @@ triangle, was suspected first and is fine (test `load16`).
    resolution; checked on the PC and on the phone, and D3D12, Vulkan and the phone compared (above).
    Diffuse GI from the table baked offline (2026-12-05): a second bake per scene file that has a
    table, picked in the app's panel; checked on the PC and on the phone, from several views (above).
-   Primary visibility by rasterization (2026-12-06): the runtime draws what each pixel sees, and
-   FirstSmoothPass traces only behind alpha-tested surfaces and after mirrors and glass (above).
+   The G-buffer by rasterization (2026-12-06): Falcor's two draws and the finishing pass replace
+   FirstSmoothPass, baked and replayed like the compute passes; no ray for the G-buffer, mirrors
+   are glossy surfaces (above).
    Next, when frame rate matters again: sample counts for the phone, training across frames.

@@ -17,6 +17,14 @@ on what is there: every access into an array of images or samplers with an index
 constant gets the decoration, on the pointer, on what is loaded through it and on the sampled images
 built from that. It also declares the capabilities this needs.
 
+Ray tracing declared but not used. A module of a raster program (the rasterized G-buffer) imports
+Falcor's scene, whose block has an acceleration structure among its members, and Slang declares the
+RayTracingKHR capability for the module although its vertex or fragment stage never touches one. The
+Maleoon 955 creates the pipeline and then loses the device at the first draw (found 2026-12-06 by
+taking the declaration out of the vertex module: nothing else changed). `strip_unused_ray_tracing`
+removes the capabilities and extensions of ray tracing from a module that has no acceleration
+structure or ray query type; bake_pack.py runs it on raster modules.
+
 `fix(words)` returns (new words, number of decorations added); used by bake_pack.py.
 """
 import struct
@@ -101,6 +109,77 @@ def fix(words):
             for target in sorted(wanted):
                 out.extend([3 << 16 | OP_DECORATE, target, NON_UNIFORM])
     return words[:5] + out, len(wanted)
+
+
+def strip_unused_ray_tracing(path):
+    """Removes ray tracing capabilities and extensions from a module that uses neither an acceleration
+    structure nor a ray query. Returns what it removed."""
+    with open(path, "rb") as f:
+        data = f.read()
+    words = list(struct.unpack(f"<{len(data) // 4}I", data))
+    capabilities = {4472: "RayQueryKHR", 4478: "RayTraversalPrimitiveCullingKHR", 4479: "RayTracingKHR"}
+    extensions = {"SPV_KHR_ray_tracing", "SPV_KHR_ray_query"}
+    kept, removed, uses = words[:5], [], False
+    i = 5
+    while i < len(words):
+        opcode, count = words[i] & 0xffff, words[i] >> 16
+        args = words[i + 1:i + count]
+        name = b"".join(struct.pack("<I", w) for w in args).split(b"\0", 1)[0].decode("utf-8", "replace") if opcode == 10 else ""
+        if opcode == OP_CAPABILITY and args[0] in capabilities:
+            removed.append((i, count, capabilities[args[0]]))
+        elif opcode == 10 and name in extensions:
+            removed.append((i, count, name))
+        elif opcode in (5341, 4472):   # OpTypeAccelerationStructureKHR, OpTypeRayQueryKHR
+            uses = True
+        i += count
+    if uses or not removed:
+        return []
+    skip = {offset: count for offset, count, _ in removed}
+    out, i = words[:5], 5
+    while i < len(words):
+        count = words[i] >> 16
+        if i not in skip:
+            out += words[i:i + count]
+        i += count
+    with open(path, "wb") as f:
+        f.write(struct.pack(f"<{len(out)}I", *out))
+    return [name for _, _, name in removed]
+
+
+def make_position_invariant(path):
+    """Decorates the vertex stage's position output as Invariant: two raster programs with the same
+    vertex code (the depth pre-pass and the G-buffer draw, which tests for an equal depth) must give a
+    vertex the same position to the bit, whatever else each program's stage computes. Returns whether
+    it added the decoration."""
+    with open(path, "rb") as f:
+        data = f.read()
+    words = list(struct.unpack(f"<{len(data) // 4}I", data))
+    BUILTIN, POSITION, INVARIANT = 11, 0, 18
+    out, i, added = words[:5], 5, False
+    decorated = set()
+    j = 5
+    while j < len(words):
+        opcode, count = words[j] & 0xffff, words[j] >> 16
+        if opcode == OP_DECORATE and words[j + 2] == INVARIANT:
+            decorated.add((words[j + 1],))
+        elif opcode == OP_MEMBER_DECORATE and words[j + 3] == INVARIANT:
+            decorated.add((words[j + 1], words[j + 2]))
+        j += count
+    while i < len(words):
+        opcode, count = words[i] & 0xffff, words[i] >> 16
+        out += words[i:i + count]
+        if opcode == OP_DECORATE and count == 4 and words[i + 2] == BUILTIN and words[i + 3] == POSITION and (words[i + 1],) not in decorated:
+            out += [3 << 16 | OP_DECORATE, words[i + 1], INVARIANT]
+            added = True
+        elif (opcode == OP_MEMBER_DECORATE and count == 5 and words[i + 3] == BUILTIN and words[i + 4] == POSITION
+              and (words[i + 1], words[i + 2]) not in decorated):
+            out += [4 << 16 | OP_MEMBER_DECORATE, words[i + 1], words[i + 2], INVARIANT]
+            added = True
+        i += count
+    if added:
+        with open(path, "wb") as f:
+            f.write(struct.pack(f"<{len(out)}I", *out))
+    return added
 
 
 def fix_file(path):
