@@ -48,7 +48,9 @@
 //   --shaders <dir>   the runtime's own SPIR-V (default: shaders next to the executable)
 //   --models <dir>    the NPU models
 //   --per-pass        submit every call on its own and print the time of each (slower overall); with
-//                     --frames also each one's average over the frames after the first
+//                     --frames also each one's average over the frames after the first. Each submit adds
+//                     1.2-1.5 ms on the phone: with the environment variable NCR_BENCH_REPEAT=K the G-buffer's
+//                     passes are recorded K times, and (time with K - time with 1) / (K - 1) is a pass's own time
 //
 // The same source builds for Windows (build_pc.bat) and for OpenHarmony (run_device.sh).
 #include "ncr_runtime.h"
@@ -184,6 +186,7 @@ int run(int argc, char** argv)
                     runtime.trackSample(), runtime.animationTime(), events);
     for (const auto& [name, ms] : runtime.lastTimings()) std::printf("  %8.1f ms  %s\n", ms, name.c_str());
     std::printf("frame: %.1f ms in %zu segments\n", frameMs.back(), runtime.lastTimings().size());
+    if (!runtime.rasterSummary().empty()) std::printf("%s\n", runtime.rasterSummary().c_str());
     if (frames > 1)
     {
         double sum = 0.0;

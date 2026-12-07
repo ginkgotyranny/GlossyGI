@@ -24,12 +24,23 @@
     The projection is the camera's, jitter included, as Camera::computeRayPinhole has it, which is
     also where the pixel's view direction comes from.
 
-    Two draws of the scene. The first (psDepth) writes depth only and makes the alpha test a ray
-    would make. The second (psMain) runs with the depth test Equal and writes no depth, so the
-    material is evaluated once per pixel, for the surface the pixel shows. In one draw every
-    fragment the triangles cover would evaluate its material, hidden or not: the alpha test's
-    discard keeps a GPU from rejecting hidden fragments before they are shaded (the phone took
-    68 ms a frame for sponza that way, 2026-12-06).
+    The material must be evaluated once per pixel, for the surface the pixel shows, not for every
+    fragment the triangles cover. Two forms do that (pass property gbufferPrePass):
+
+    - With a depth pre-pass (the default, for immediate-mode GPUs: the desktop). The first draw
+      (psDepth) writes depth only and makes the alpha test a ray would make; the second (psMain)
+      runs with the depth test Equal and writes no depth.
+    - In one draw (for tile-based GPUs: what the phone's bakes use). Such a GPU sorts out the
+      hidden fragments itself before shading, whatever the draw order, as long as the fragment
+      stage cannot discard. So geometry without an alpha test is drawn first with psMain, and
+      alpha-tested geometry after it with psMainAlphaTest. The geometry is then processed once,
+      which is most of what a draw costs on the phone (2026-12-06: bathroom, 591,288 triangles at
+      640x360, 1.7 + 2.9 ms with the pre-pass, 3.0 ms in one draw). Falcor itself cannot split its
+      draw by material, so on the desktop this form draws everything with psMainAlphaTest: the
+      same picture, with every covered fragment shaded; the bake records psMain for the runtime.
+
+    What does not work is one draw with a discard in every fragment stage: nothing rejects the
+    hidden fragments then (the phone took 68 ms a frame for sponza with the table that way).
 
     The OpenHarmony runtime replays this program as it is (the bake holds its two SPIR-V modules and
     what they have bound; ohos/README.md): the vertex stage reads Falcor's vertex layout, of which
@@ -118,9 +129,28 @@ void psDepth(GBufferVSOut vsOut)
 #endif
 }
 
-/// The G-buffer of the surface the pre-pass found (depth test Equal: no alpha test here, a fragment the
-/// pre-pass discarded has another surface's depth behind it).
+GBufferPSOut gbufferOf(GBufferVSOut vsOut, uint triangleIndex);
+
+/// The G-buffer without an alpha test: of the surface the pre-pass found (depth test Equal: a fragment
+/// the pre-pass discarded has another surface's depth behind it), and in the one-draw form of geometry
+/// that has no alpha test.
 GBufferPSOut psMain(GBufferVSOut vsOut, uint triangleIndex : SV_PrimitiveID)
+{
+    return gbufferOf(vsOut, triangleIndex);
+}
+
+/// The one-draw form's stage for alpha-tested geometry.
+GBufferPSOut psMainAlphaTest(GBufferVSOut vsOut, uint triangleIndex : SV_PrimitiveID)
+{
+#if USE_ALPHA_TEST
+    VertexData v = {};
+    v.texC = vsOut.texC;
+    if (gScene.materials.alphaTest(v, vsOut.materialID, 0.f)) discard;
+#endif
+    return gbufferOf(vsOut, triangleIndex);
+}
+
+GBufferPSOut gbufferOf(GBufferVSOut vsOut, uint triangleIndex)
 {
     // The hit of the pixel's ray on this triangle, and from it what a compute pass would load.
     const uint2 pixel = uint2(vsOut.posH.xy);

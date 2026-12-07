@@ -202,7 +202,9 @@ public:
         const char* depthFunc,
         bool depthWrite,
         bool depthClear,
-        uint2 frameDim
+        uint2 frameDim,
+        const ref<Program>& pOpaqueProgram,
+        const ref<ProgramVars>& pOpaqueVars
     )
     {
         mPass = name;
@@ -215,6 +217,14 @@ public:
             writeFile(mDir / "spirv" / (name + ".vs.spv"), vs.data, vs.size);
             writeFile(mDir / "spirv" / (name + ".ps.spv"), ps.data, ps.size);
             record("rasterpass {}", name);
+            if (pOpaqueProgram)
+            {
+                // The fragment stage for geometry that needs no alpha test (the one-draw form of the G-buffer).
+                const auto pOpaqueKernels = pOpaqueProgram->getActiveVersion()->getKernels(mpDevice, pOpaqueVars.get());
+                const auto opaque = pOpaqueKernels->getKernel(ShaderType::Pixel)->getBlobData();
+                writeFile(mDir / "spirv" / (name + ".opaque.ps.spv"), opaque.data, opaque.size);
+                record("rasteropaque {}", name);
+            }
         }
         mCall = mStep++;
         record("draw {} {}", mCall, name);
@@ -760,11 +770,13 @@ void NeuralRadiosity::bakeDraw(
     const std::vector<float4>& clears,
     const char* depthFunc,
     bool depthWrite,
-    bool depthClear
+    bool depthClear,
+    const ref<Program>& pOpaqueProgram,
+    const ref<ProgramVars>& pOpaqueVars
 )
 {
     if (gBaker)
-        gBaker->draw(name, pProgram, pVars, targets, clears, depthFunc, depthWrite, depthClear, mFrameDim);
+        gBaker->draw(name, pProgram, pVars, targets, clears, depthFunc, depthWrite, depthClear, mFrameDim, pOpaqueProgram, pOpaqueVars);
 }
 
 void NeuralRadiosity::bakeSkippedPass(const ref<ComputePass>& pPass, const char* name)
@@ -850,6 +862,7 @@ void NeuralRadiosity::bakeExport(RenderContext* pRenderContext)
     // batch has diffuse rows then.
     // The G-buffer by rasterization: the frame holds a draw (GBufferRaster) instead of FirstSmoothPass.
     baker.record("value primary.raster {}", mPrimaryRaster ? 1 : 0);
+    baker.record("value primary.prePass {}", (mPrimaryRaster && mGBufferPrePass) ? 1 : 0);
     const bool diffuseBaked = mDiffuseBaked && mDiffuseCache.ready();
     baker.record("value diffuseGI.baked {}", diffuseBaked ? 1 : 0);
     if (diffuseBaked)

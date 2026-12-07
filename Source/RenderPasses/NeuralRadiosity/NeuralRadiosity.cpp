@@ -148,6 +148,7 @@ namespace
     const char kDiffTrainOnGlossy[] = "diffTrainOnGlossy";
     const char kRandomTrainDir[] = "randomTrainDir";
     const char kPrimaryRaster[] = "primaryRaster";
+    const char kGBufferPrePass[] = "gbufferPrePass";
     const char kGBufferRasterFile[] = "RenderPasses/NeuralRadiosity/GBufferRaster.3d.slang";
     const char kGBufferFinishFile[] = "RenderPasses/NeuralRadiosity/GBufferFinish.cs.slang";
     // Diffuse GI from a baked table instead of the diffuse network (static scenes).
@@ -390,6 +391,8 @@ NeuralRadiosity::NeuralRadiosity(ref<Device> pDevice, const Properties& props) :
             mRandomTrainDir = value;
         else if (key == kPrimaryRaster)
             mPrimaryRaster = value;
+        else if (key == kGBufferPrePass)
+            mGBufferPrePass = value;
         else if (key == kDiffuseGI)
         {
             const std::string mode = value;
@@ -725,6 +728,7 @@ Properties NeuralRadiosity::getProperties() const
     props[kDiffTrainOnGlossy] = mDiffTrainOnGlossy;
     props[kRandomTrainDir] = mRandomTrainDir;
     props[kPrimaryRaster] = mPrimaryRaster;
+    props[kGBufferPrePass] = mGBufferPrePass;
     props[kDiffuseGI] = mDiffuseBaked ? "baked" : "nn";
     if (!mDiffuseCachePath.empty()) props[kDiffuseCachePath] = mDiffuseCachePath;
     props[kDiffuseCacheTrainNetwork] = mDiffuseCacheTrainNetwork;
@@ -1055,6 +1059,15 @@ void NeuralRadiosity::renderUI(Gui::Widgets& widget)
             "Mirrors and glass are then glossy surfaces the specular network answers for.\n"
             "Off: FirstSmoothPass traces a ray per pixel and follows mirrors and glass."
         );
+        if (mPrimaryRaster)
+        {
+            training.checkbox("G-Buffer Depth Pre-Pass", mGBufferPrePass);
+            training.tooltip(
+                "On: a depth-only draw first, then the G-buffer with the depth test Equal (this GPU).\n"
+                "Off: one draw, as baked for tile-based GPUs, which reject hidden fragments themselves;\n"
+                "here every covered fragment is then shaded."
+            );
+        }
         training.var("RHS Glossy Bounces", mRhsGlossyBounces, 0u, 8u);
         training.tooltip(
             "Maximum extra BSDF scatters at non-delta glossy hits on an RHS training path.\n"
@@ -1315,6 +1328,9 @@ void NeuralRadiosity::setScene(RenderContext* pRenderContext, const ref<Scene>& 
     mpGBufferDepthProgram = nullptr;
     mpGBufferDepthVars = nullptr;
     mpGBufferDepthState = nullptr;
+    mpGBufferSingleProgram = nullptr;
+    mpGBufferSingleVars = nullptr;
+    mpGBufferSingleState = nullptr;
     mpGBufferFinish = nullptr;
     mpConeTrace = nullptr;
     mpSpecPrimary = nullptr;
@@ -1688,6 +1704,7 @@ void NeuralRadiosity::gbufferRasterPass(RenderContext* pRenderContext, const Ren
     }
     // No culling unless forced: a ray hits a surface from either side.
     const RasterizerState::CullMode cullMode = mForceCullMode ? mCullMode : RasterizerState::CullMode::None;
+    if (mGBufferPrePass)
     {
         // Depth only, with the alpha test: the nearest surface per pixel.
         FALCOR_PROFILE(pRenderContext, "GBufferDepth");
@@ -1701,8 +1718,12 @@ void NeuralRadiosity::gbufferRasterPass(RenderContext* pRenderContext, const Ren
         bakeDraw(mpGBufferDepthProgram, mpGBufferDepthVars, "GBufferDepth", {}, {}, "less", true, true);
     }
     {
-        // The G-buffer of those surfaces: depth test Equal, each pixel's material evaluated once.
+        // The G-buffer: with the pre-pass, of the surfaces it found (depth test Equal, each pixel's material
+        // evaluated once); without it, in one draw that finds the nearest surface itself.
         FALCOR_PROFILE(pRenderContext, "GBufferRaster");
+        const ref<GraphicsState>& pState = mGBufferPrePass ? mpGBufferRasterState : mpGBufferSingleState;
+        const ref<ProgramVars>& pVars = mGBufferPrePass ? mpGBufferRasterVars : mpGBufferSingleVars;
+        if (!mGBufferPrePass) pRenderContext->clearDsv(mpGBufferDepth->getDSV().get(), 1.f, 0);
         // Integer targets are cleared as UAVs (to zero).
         for (size_t i = 0; i < targets.size(); i++)
         {
@@ -1711,13 +1732,18 @@ void NeuralRadiosity::gbufferRasterPass(RenderContext* pRenderContext, const Ren
         }
         for (uint32_t i = 0; i < targets.size(); i++) mpGBufferRasterFbo->attachColorTarget(targets[i], i);
         mpGBufferRasterFbo->attachDepthStencilTarget(mpGBufferDepth);
-        mpGBufferRasterState->setFbo(mpGBufferRasterFbo); // sets the viewport
+        pState->setFbo(mpGBufferRasterFbo); // sets the viewport
 
-        ShaderVar var = mpGBufferRasterVars->getRootVar();
+        ShaderVar var = pVars->getRootVar();
         var["gGBufferRaster"]["frameDim"] = mFrameDim;
         bindDiffuseCache(var["gGBufferRaster"]);
-        mpScene->rasterize(pRenderContext, mpGBufferRasterState.get(), mpGBufferRasterVars.get(), cullMode);
-        bakeDraw(mpGBufferRasterProgram, mpGBufferRasterVars, "GBufferRaster", targets, clears, "equal", false, false);
+        mpScene->rasterize(pRenderContext, pState.get(), pVars.get(), cullMode);
+        if (mGBufferPrePass)
+            bakeDraw(mpGBufferRasterProgram, mpGBufferRasterVars, "GBufferRaster", targets, clears, "equal", false, false);
+        else
+            // The runtime draws geometry without an alpha test first, with psMain: a tile-based GPU then
+            // shades only what is seen of it.
+            bakeDraw(mpGBufferSingleProgram, mpGBufferSingleVars, "GBufferRaster", targets, clears, "less", true, true, mpGBufferRasterProgram, mpGBufferRasterVars);
     }
     {
         FALCOR_PROFILE(pRenderContext, "GBufferFinish");
@@ -2561,6 +2587,20 @@ void NeuralRadiosity::updatePrograms(RenderContext* pRenderContext, const Render
         depth.setDepthFunc(ComparisonFunc::Equal).setDepthWriteMask(false);
         mpGBufferRasterState->setDepthStencilState(DepthStencilState::create(depth));
         mpGBufferRasterFbo = Fbo::create(mpDevice);
+    }
+
+    if (!mpGBufferSingleProgram)
+    {
+        // The one-draw form: the nearest surface wins, and the stage makes the alpha test.
+        ProgramDesc desc = baseDesc;
+        desc.addShaderLibrary(kGBufferRasterFile).vsEntry("vsMain").psEntry("psMainAlphaTest");
+        mpGBufferSingleProgram = Program::create(mpDevice, desc, defines);
+        mpGBufferSingleVars = ProgramVars::create(mpDevice, mpGBufferSingleProgram.get());
+        mpGBufferSingleState = GraphicsState::create(mpDevice);
+        mpGBufferSingleState->setProgram(mpGBufferSingleProgram);
+        DepthStencilState::Desc depth;
+        depth.setDepthFunc(ComparisonFunc::Less).setDepthWriteMask(true);
+        mpGBufferSingleState->setDepthStencilState(DepthStencilState::create(depth));
     }
 
     if (!mpGBufferDepthProgram)

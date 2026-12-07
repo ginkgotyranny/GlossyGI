@@ -675,13 +675,27 @@ name>` picks one). (2) sibenik's camera path passes through geometry for two sam
 Falcor finds what a pixel shows by tracing; a phone renderer draws it. Since 2026-12-06 the desktop
 pass does the latter (`CLAUDE.md`, "The G-buffer by rasterization"; pass property `primaryRaster`,
 default on, `False` is the pass as it was): FirstSmoothPass, which traced a path per pixel, is
-replaced by two draws of the scene and a small compute pass, and no ray is traced for the G-buffer.
+replaced by a draw of the scene and a small compute pass, and no ray is traced for the G-buffer.
 
 | Pass | What it does |
 |---|---|
-| `GBufferDepth` (draw; `GBufferRaster.3d.slang`, `vsMain` + `psDepth`) | depth only, with the alpha test: the nearest surface per pixel |
-| `GBufferRaster` (draw; `vsMain` + `psMain`, depth test Equal, no depth write) | for that surface, into eight targets: colour before the networks, hit record, position, normal, albedo, roughness, primary position, active flag; with `diffuseGI` = `baked` also the table lookup of a rough pixel |
+| `GBufferRaster` (draw; `GBufferRaster.3d.slang`) | for the surface each pixel shows, into eight targets: colour before the networks, hit record, position, normal, albedo, roughness, primary position, active flag; with `diffuseGI` = `baked` also the table lookup of a rough pixel |
 | `GBufferFinish` (compute) | the sky's colour, the view direction, the diffuse and specular masks; copies the drawn colour into `gColor` |
+
+The material must be evaluated once per pixel, not for every fragment the triangles cover, and the
+two kinds of GPU get there differently (pass property `gbufferPrePass`):
+
+| | Desktop (default, `gbufferPrePass` on) | Phone (`bake_scene.py` bakes with it off) |
+|---|---|---|
+| How hidden fragments are kept from being shaded | a depth pre-pass, `GBufferDepth` (`vsMain` + `psDepth`: depth only, with the alpha test), then the G-buffer with the depth test Equal | the GPU's own hidden surface removal: a tile-based GPU sorts the fragments of a tile out before shading, whatever the draw order, as long as the fragment stage cannot discard |
+| Draws of the scene | two | one |
+| Fragment stages | `psMain` | `psMain` for geometry without an alpha test, drawn first; `psMainAlphaTest` for alpha-tested geometry, drawn after it (a stage that can discard switches hidden surface removal off for its draw and the draws after it) |
+| In the bake | `rasterpass GBufferDepth`, `rasterpass GBufferRaster` | `rasterpass GBufferRaster` with `rasteropaque GBufferRaster` (`spirv/GBufferRaster.opaque.ps.spv` is `psMain`) |
+
+Falcor cannot split its own draw by material, so with `gbufferPrePass` off the desktop draws
+everything with `psMainAlphaTest` (the same picture; every covered fragment shaded) and the bake
+records `psMain` beside it; the runtime, which issues the draws itself and knows each geometry's
+`opaque` flag, makes the split.
 
 One thing FirstSmoothPass did is gone on purpose (the user's decision): it followed a mirror or a
 pane of glass and shaded what was seen in it. Now a mirror is a glossy surface the specular network
@@ -698,8 +712,8 @@ a draw of the runtime's own, and kept FirstSmoothPass for everything else; it is
 
 | What | In the bake (`BakeExport.cpp`, `Baker::draw`) | In the runtime (`replay_bake.h`) |
 |---|---|---|
-| The program | `rasterpass <Pass>`, `spirv/<Pass>.vs.spv` and `.ps.spv`; `bake_pack.py` merges the two modules' bindings and writes `input <Pass> <location> <attribute>` for the vertex stage | `createRasterPipeline`: a graphics pipeline with descriptor sets as for a compute pass |
-| The draw | `draw <step> <Pass>` in the recorded frame, with everything it had bound | `Bake::draw`: one `vkCmdDrawIndexed` per geometry instance of the bake, the first instance selecting its id |
+| The program | `rasterpass <Pass>`, `spirv/<Pass>.vs.spv` and `.ps.spv`, and with `rasteropaque <Pass>` also `.opaque.ps.spv`; `bake_pack.py` merges the modules' bindings and writes `input <Pass> <location> <attribute>` for the vertex stage | `createRasterPipeline`: a graphics pipeline (two with an opaque stage) with descriptor sets as for a compute pass |
+| The draw | `draw <step> <Pass>` in the recorded frame, with everything it had bound | `Bake::draw`: one `vkCmdDrawIndexed` per geometry instance of the bake that can be in view (its vertices' bounds, where its transform has them, against the view frustum; Falcor draws them all, and `NCR_REPLAY_NO_CULL=1` does too), the first instance selecting its id |
 | Vertices | Falcor's layout: position, packed normal / tangent, texture coordinate; per instance the geometry instance id | the scene's vertex buffer as binding 0 (stride 32), a buffer of 0, 1, 2, ... at instance rate as binding 1; 16-bit indices lie two to a word of the index buffer |
 | Targets | `target <step> <index> <texture> <r> <g> <b> <a>`: the texture per `SV_TARGET` and what it is cleared to | colour attachments in the layout the compute passes use (GENERAL), cleared to those values |
 | Depth | `depth <step> less|equal <write> <clear> <width> <height>` | one depth buffer for all raster passes; a draw clears it or goes on from the draw before |
@@ -717,10 +731,18 @@ to the bit.
    version drew the pixel's colour into `gColor`, which ResolvePass multiplies by the networks'
    answers; from the second frame on the phone kept the old product in every 8x8 block the draw
    left unchanged. Hence the colour target of its own and the per-target clear values.
-2. *Without a depth pre-pass the draw is slow.* The alpha test's `discard` in the G-buffer's
-   fragment stage keeps the GPU from rejecting hidden fragments before they are shaded, so every
-   fragment the triangles cover evaluated its material and, with the table, looked it up: sponza
-   68.5 ms a frame for the draw. With the pre-pass and the depth test Equal: 4.3 + 19.1 ms.
+2. *Something must reject the hidden fragments before they are shaded.* The first version had one
+   draw with the alpha test's `discard` in its fragment stage, which rules that out on any GPU:
+   every fragment the triangles cover evaluated its material and, with the table, looked it up
+   (sponza with the table: 68.5 ms a frame for the draw). A depth pre-pass cures it everywhere;
+   on the phone the GPU does it for nothing once the stage cannot discard, and the pre-pass's draw
+   of the whole scene is saved (table below).
+3. *A submit costs 1.2 to 1.5 ms, also when its command buffer is empty.* `--per-pass` submits
+   every pass on its own, so its figures are that much too high for each pass (the G-buffer's
+   three passes looked like 9-11 ms where they took 3-5). A pass's own time is measured with
+   `NCR_BENCH_REPEAT=K`, which records the G-buffer's passes K times in their command buffer:
+   (time with K - time with 1) / (K - 1); `ohos/_build/s7/bench.sh` does it. A frame has about
+   nine submits (the host steps between them read counts or run the NPU).
 
 **Checked**, 640x360, online training from a fresh model, 61 frames against Falcor's frame 60:
 
@@ -734,29 +756,49 @@ to the bit.
 The few values the PC runtime differs in are surfaces lying in one place: with the depth test Equal
 both are shaded and the one drawn later stays, and the runtime draws in another order than Falcor.
 
-**Time on the phone** (the same runs; per pass from 31 frames with every pass submitted on its
-own, which adds a millisecond or two to each; rays = a bake with `--props "{'primaryRaster': False}"`
-run right after):
+**Checked again in the one-draw form** (the phone's bakes since then): PC runtime living-room 9 of
+921,600 values, 51.8 dB, sponza 39 values, 46.9 dB; phone living-room 99.996%, 48.3 dB, sponza
+with the table 99.978%, 44.7 dB. On the desktop the one-draw form gives the hit records of the
+pre-pass form (sponza, bathroom, living-room on Vulkan, sponza on D3D12).
 
-| Scene | GBufferDepth + GBufferRaster + GBufferFinish | FirstSmoothPass (rays) | Frame, raster / rays |
+**Time on the phone**, each pass's own time (`bench.sh`: 21 frames without training):
+
+| Scene | Depth pre-pass form: GBufferDepth + GBufferRaster + GBufferFinish | One draw: GBufferRaster + GBufferFinish | FirstSmoothPass (rays) |
 |---|---|---|---|
-| bathroom static, network (591,288 triangles, 852 instances) | 3.6 + 5.3 + 2.5 = 11.4 ms | 4.0 ms | 371.9 / 361.3 ms |
-| living-room anim, network (143,163 triangles, 65 instances) | 3.9 + 3.2 + 1.9 = 9.1 ms | 5.4 ms | 358.8 / 343.8 ms |
-| sponza anim, table (555,501 triangles, 27 instances) | 4.7 + 21.0 + 3.3 = 29.0 ms | 18.1 ms | 247.1 / 239.3 ms |
+| bathroom static, network (591,288 triangles, 375,811 vertices, 852 instances) | 1.69 + 2.95 + 0.48 = 5.1 ms | 2.83 + 0.48 = 3.3 ms | 1.8 ms |
+| living-room anim, network (143,163 triangles, 65 instances) | 0.66 + 1.72 + 0.50 = 2.9 ms | 1.69 + 0.50 = 2.2 ms | 1.7 ms |
+| sponza anim, network (555,501 triangles, 677,851 vertices, 27 instances) | 2.20 + 3.42 + 0.48 = 6.1 ms | 4.23 + 0.50 = 4.7 ms | not measured |
+| sponza anim, table | not measured this way | 16.82 + 0.53 = 17.4 ms | 14.4 ms |
 
-So the rasterized G-buffer traces no ray and is not faster: 4 to 11 ms more per frame than the ray
-path it replaces. The phone's ray queries were cheap for primary rays; two draws of the whole scene
-and eight 32-bit float targets are not free. Not tuned: one draw call per geometry instance, the
-finishing pass as a pass of its own, the targets' formats. (The absolute frame times of that day
-are well above those of 2026-12-05 in either mode: the phone had been running for hours.)
+Where the one draw's time goes (experiments on bathroom and sponza: a scissor of one pixel leaves
+the geometry stage, one colour target instead of eight leaves out the others' stores): bathroom
+2.95 ms = 1.2 ms vertex stage and binning + 1.2 ms fragments + 0.5 ms for the eight targets;
+sponza 4.0 ms = 1.7 + 1.6 + 0.3 to 0.7. The geometry stage follows the vertex count (about 3 ns
+a vertex), not the number of draws (852 in bathroom, 27 in sponza), and these scenes have 0.5 to
+2.9 vertices per pixel of the 640x360 picture. Tried without effect: positions and texture
+coordinates in tight vertex buffers of their own (2.90-2.98 against 2.95 ms; the vendor's material
+recommends it for binning), not storing depth (within the noise). View-frustum culling is in, and
+costs nothing, but in these views nearly everything is in view (851 of 852, 54 of 65, 26 of 27
+instances). What is left to take: the eight targets hold 104 bytes per pixel (narrower formats
+need the compute passes' declarations changed with them), and the scenes have no levels of detail.
 
-All twenty-five scenes were baked again and pushed, and the app ran fifteen of them without an error:
-the ten with the table (117-215 ms a frame) and five with the network (223-280 ms); the pictures
-are as before except for the mirrors (`ohos/_build/s7b/tour_sheet.jpeg`).
+With the table, 12.6 of GBufferRaster's 16.8 ms in sponza are the lookups of the rough pixels,
+which the ray path pays as well (FirstSmoothPass 14.4 ms): eight cells per pixel, each found
+through a hash, so each a read at a random place of a 173 MB table. Rewriting the lookup without
+its data-dependent branches changed nothing (16.98 ms): it waits for memory, not for arithmetic.
+That is the table's layout, not the rasterizer.
 
-When all twenty-five scenes were baked again, one bake crashed in Falcor (bathroom anim, access
-violation in the baked frame, no dump); the same bake ran five times afterwards without a fault.
-Not explained.
+So the rasterized G-buffer traces no ray and costs 0.5 to 1.5 ms more than the rays did in the
+scenes measured both ways with the network (3 ms more with the table).
+
+All twenty-five scenes were baked again in the one-draw form and pushed, and the app ran fifteen of
+them without an error: the ten with the table (112-214 ms a frame) and five with the network
+(247-275 ms); the pictures are as before except for the mirrors (`ohos/_build/s7c/tour_sheet.jpeg`).
+
+Both times all twenty-five scenes were baked in one go that day, one bake crashed in Falcor: bathroom
+anim, the bake right after bathroom's with the table, with an access violation in the baked frame
+and no dump. The same bake alone ran six times without a fault. Probably the GPU memory the process
+before it had not given back yet; not proven. `bake_scene.py --all` now tries a failed bake once more.
 
 ### After a change of `NCRConfig.h`
 

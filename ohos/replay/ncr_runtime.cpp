@@ -1248,7 +1248,12 @@ struct Runtime::State
                 if (bake.passes.at(call.pass).raster)
                 {
                     // A draw of the scene as it is now (NeuralRadiosity::gbufferRasterPass).
-                    bake.draw(record(call.pass), call);
+                    // Measuring aid: with --per-pass, NCR_BENCH_REPEAT=K records the draw K times in its command
+                    // buffer. A submit alone costs 1.2-1.5 ms on the phone, so a pass's own time is the
+                    // difference of two runs: (time with K - time with 1) / (K - 1).
+                    const int repeat = options.perPass && std::getenv("NCR_BENCH_REPEAT") ? std::max(1, std::atoi(std::getenv("NCR_BENCH_REPEAT"))) : 1;
+                    VkCommandBuffer c = record(call.pass + (repeat > 1 ? " x" + std::to_string(repeat) : ""));
+                    for (int r = 0; r < repeat; r++) bake.draw(c, call);
                     if (options.perPass) flush();
                     continue;
                 }
@@ -1277,7 +1282,13 @@ struct Runtime::State
                 }
                 if (dims[0] == 0) continue;   // nothing to do (a frame without specular pixels)
                 const bool clusterCall = call.pass == "ClusterReproject" || call.pass == "ConeTraceScreen" || call.pass == "ClusterSpatialReuse";
-                bake.dispatch(record(call.pass), call, dims[0], dims[1], dims[2], clusterCall && clusterAlternate);
+                {
+                    // The same aid for the two compute passes a G-buffer comes from.
+                    const bool bench = options.perPass && std::getenv("NCR_BENCH_REPEAT") && (call.pass == "GBufferFinish" || call.pass == "FirstSmoothPass");
+                    const int repeat = bench ? std::max(1, std::atoi(std::getenv("NCR_BENCH_REPEAT"))) : 1;
+                    VkCommandBuffer c = record(call.pass + (repeat > 1 ? " x" + std::to_string(repeat) : ""));
+                    for (int r = 0; r < repeat; r++) bake.dispatch(c, call, dims[0], dims[1], dims[2], clusterCall && clusterAlternate);
+                }
                 if (options.perPass) flush();
                 continue;
             }
@@ -1397,6 +1408,13 @@ bool Runtime::primaryRaster() const
     for (const auto& [name, p] : s->bake.passes)
         if (p.raster) return true;
     return false;
+}
+
+std::string Runtime::rasterSummary() const
+{
+    if (!primaryRaster() || s->bake.sceneTriangles == 0) return "";
+    return format("G-buffer draw: %u of %zu geometry instances and %llu of %llu triangles could be in view (the last frame)",
+                  s->bake.drawnGeometries, s->bake.geometry.size(), (unsigned long long)s->bake.drawnTriangles, (unsigned long long)s->bake.sceneTriangles);
 }
 
 const char* Runtime::clusterMode() const

@@ -22,6 +22,8 @@ names. It also repairs the SPIR-V in place where Falcor's Slang leaves out what 
              <index16> <frontFaceCW> <opaque> <12 floats: 3x4 transform>
     pass <Pass> <groupX> <groupY> <groupZ>
     rasterpass <Pass>                                a raster program instead: spirv/<Pass>.vs.spv and .ps.spv
+    rasteropaque <Pass>                              it also has spirv/<Pass>.opaque.ps.spv: the fragment stage for geometry
+                                                     without an alpha test, which the runtime draws first with it
     input <Pass> <location> <name>                   its vertex attributes: pos, texC, instanceID (Falcor's vertex layout)
     binding <Pass> <set> <binding> <descriptor type> <count> <shader path>
     uniform <Pass> <block> <member> <byteOffset> <byteSize>
@@ -82,8 +84,9 @@ def main():
     for name, info in bake["passes"].items():
         if info.get("raster"):
             # Two modules with one set of bindings between them.
-            stages = [spirv_info.reflect(os.path.join(folder, "spirv", f"{name}.{stage}.spv")) for stage in ("vs", "ps")]
-            for stage in ("vs", "ps"):
+            stage_names = ["vs", "ps"] + (["opaque.ps"] if info.get("opaque") else [])
+            stages = [spirv_info.reflect(os.path.join(folder, "spirv", f"{name}.{stage}.spv")) for stage in stage_names]
+            for stage in stage_names:
                 repaired += spirv_fix.fix_file(os.path.join(folder, "spirv", f"{name}.{stage}.spv"))
                 # A raster stage that declares ray tracing without using it loses the device on the phone.
                 spirv_fix.strip_unused_ray_tracing(os.path.join(folder, "spirv", f"{name}.{stage}.spv"))
@@ -96,6 +99,8 @@ def main():
             modules[name] = {"bindings": sorted(merged.values(), key=lambda b: (b["set"] if b["set"] is not None else -1,
                                                                                  b["binding"] if b["binding"] is not None else -1))}
             pass_lines.append(f"rasterpass {name}")
+            if info.get("opaque"):
+                pass_lines.append(f"rasteropaque {name}")
             for i in stages[0]["inputs"]:
                 pass_lines.append(f"input {name} {i['location']} {i['name'].split('.')[-1]}")
         else:

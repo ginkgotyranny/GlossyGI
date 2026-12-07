@@ -540,7 +540,8 @@ private:
     void bakeSkippedPass(const ref<ComputePass>& pPass, const char* name);
     /// Records a draw of the scene with a raster program, its bindings and its render targets.
     /// `depthFunc`: "less" or "equal"; `depthClear`: the draw starts from a cleared depth buffer (otherwise
-    /// from the one the draw before it left).
+    /// from the one the draw before it left). `pOpaqueProgram`: the same program with a fragment stage
+    /// for geometry that needs no alpha test, which the runtime draws first with it.
     void bakeDraw(
         const ref<Program>& pProgram,
         const ref<ProgramVars>& pVars,
@@ -549,7 +550,9 @@ private:
         const std::vector<float4>& clears,
         const char* depthFunc,
         bool depthWrite,
-        bool depthClear
+        bool depthClear,
+        const ref<Program>& pOpaqueProgram = nullptr,
+        const ref<ProgramVars>& pOpaqueVars = nullptr
     );
     void bakeHost(const std::string& step);
     bool bakeRecording() const;   // this frame is being recorded
@@ -705,6 +708,14 @@ private:
     ref<Program> mpGBufferRasterProgram;
     ref<ProgramVars> mpGBufferRasterVars;
     ref<Fbo> mpGBufferRasterFbo;
+    /// How the rasterized G-buffer shades each pixel once (GBufferRaster.3d.slang): true = a depth pre-pass
+    /// and the depth test Equal (immediate-mode GPUs: the desktop); false = one draw, relying on a
+    /// tile-based GPU's hidden surface removal (the phone's bakes: ohos/tools/bake_scene.py sets it).
+    bool mGBufferPrePass = true;
+    /// The one-draw form: everything with the alpha-testing fragment stage (entry psMainAlphaTest).
+    ref<GraphicsState> mpGBufferSingleState;
+    ref<Program> mpGBufferSingleProgram;
+    ref<ProgramVars> mpGBufferSingleVars;
     /// The depth pre-pass of the rasterized G-buffer (same file and vertex stage, entry psDepth).
     ref<GraphicsState> mpGBufferDepthState;
     ref<Program> mpGBufferDepthProgram;

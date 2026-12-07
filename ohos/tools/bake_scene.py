@@ -36,6 +36,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
@@ -88,7 +89,14 @@ def main():
         failed = []
         for scene, variant, diffuse_gi in variants(args.diffuse_gi):
             if not bake(args, scene, variant, diffuse_gi, None):
-                failed.append(f"{scene} {variant_dir(variant, diffuse_gi)}")
+                # Seen twice on 2026-12-06, both times bathroom anim right after bathroom's bake with the
+                # diffuse GI table: Falcor dies with an access violation in the baked frame, and the same
+                # bake alone never does (six runs). Probably the GPU memory of the process before it;
+                # not proven. One more try after a pause.
+                time.sleep(15)
+                print(f"{scene} {variant_dir(variant, diffuse_gi)}: trying once more")
+                if not bake(args, scene, variant, diffuse_gi, None):
+                    failed.append(f"{scene} {variant_dir(variant, diffuse_gi)}")
         if failed:
             sys.exit("failed: " + ", ".join(failed))
         return
@@ -115,10 +123,14 @@ def bake(args, scene, variant, diffuse_gi, out):
         shutil.rmtree(out)
     os.makedirs(out)
     mogwai = os.environ.get("MOGWAI", os.path.join(REPO, "build", "windows-vs2022", "bin", "Release", "Mogwai.exe"))
-    props = args.props.strip()
+    # The phone's GPU is tile-based: the G-buffer in one draw, without the desktop's depth pre-pass
+    # (GBufferRaster.3d.slang). --props can say otherwise.
+    values = {"gbufferPrePass": False}
     if diffuse_gi == "baked":
         # The table is only read (the pass fails with the bake_gi.bat command when it is missing).
-        props = repr({"diffuseGI": "baked", **(ast.literal_eval(props) if props else {})})
+        values["diffuseGI"] = "baked"
+    values.update(ast.literal_eval(args.props.strip()) if args.props.strip() else {})
+    props = repr(values)
     env = dict(os.environ)
     env.update({
         "NCR_BAKE_DIR": out,

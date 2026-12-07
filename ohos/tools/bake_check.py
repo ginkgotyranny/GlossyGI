@@ -35,6 +35,9 @@ def load(folder):
             elif kind == "rasterpass":
                 # A raster program (vertex and fragment module): spirv/<Pass>.vs.spv, spirv/<Pass>.ps.spv.
                 bake["passes"][p[1]] = {"group": [1, 1, 1], "raster": True}
+            elif kind == "rasteropaque":
+                # A second fragment module of that program, for geometry without an alpha test: spirv/<Pass>.opaque.ps.spv.
+                bake["passes"][p[1]]["opaque"] = True
             elif kind == "call":
                 step = int(p[1])
                 bake["calls"][step] = {"pass": p[2], "dims": [int(x) for x in p[3:6]], "binds": {}}

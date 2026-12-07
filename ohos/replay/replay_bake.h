@@ -53,6 +53,10 @@ struct Pass
     // instead of a compute module: Falcor's rasterized G-buffer (GBufferRaster.3d.slang).
     bool raster = false;
     std::map<std::string, uint32_t> inputs;   // vertex attribute -> location: pos, texC, instanceID
+    // The same program with the fragment module for geometry without an alpha test (spirv/<Pass>.opaque.ps.spv):
+    // that geometry is drawn first with it, and the GPU's hidden surface removal shades only what is seen.
+    bool opaqueStage = false;
+    VkPipeline opaquePipeline = VK_NULL_HANDLE;
     VkRenderPass renderPass = VK_NULL_HANDLE;
     VkFramebuffer framebuffer = VK_NULL_HANDLE;
     Buffer instanceIds;                       // 0, 1, 2, ...: the per-instance attribute a draw's first instance selects
@@ -133,6 +137,7 @@ public:
     VkImageView depthView = VK_NULL_HANDLE;
     VkFormat depthFormat = VK_FORMAT_UNDEFINED;
     uint32_t depthWidth = 0, depthHeight = 0;
+    std::vector<std::array<float, 6>> geometryBounds;   // per entry of `geometry`: min and max of its vertices, its own space
     std::vector<std::string> passOrder;
     std::map<std::string, Pass> passes;
     std::map<uint32_t, Call> calls;             // by step
@@ -160,6 +165,7 @@ public:
         for (auto& [name, p] : passes)
         {
             if (p.pipeline) vkDestroyPipeline(dev.device, p.pipeline, nullptr);
+            if (p.opaquePipeline) vkDestroyPipeline(dev.device, p.opaquePipeline, nullptr);
             if (p.framebuffer) vkDestroyFramebuffer(dev.device, p.framebuffer, nullptr);
             if (p.renderPass) vkDestroyRenderPass(dev.device, p.renderPass, nullptr);
             if (p.instanceIds.buffer) dev.destroy(p.instanceIds);
@@ -652,6 +658,12 @@ private:
                 p.raster = true;
                 passOrder.push_back(p.name);
                 passes[p.name] = p;
+            }
+            else if (kind == "rasteropaque")
+            {
+                std::string passName;
+                in >> passName;
+                passes[passName].opaqueStage = true;
             }
             else if (kind == "input")
             {
@@ -1178,7 +1190,16 @@ private:
         depthAttachment.format = depthFormat;
         depthAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
         depthAttachment.loadOp = draw->depthClear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-        depthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        // Depth goes back to memory only if the next draw of the frame goes on from it (the G-buffer draw
+        // after a depth pre-pass).
+        bool depthUsedLater = false;
+        for (const auto& [step, c] : calls)
+        {
+            if (step <= draw->step || !passes.at(c.pass).raster) continue;
+            depthUsedLater = !c.depthClear;
+            break;
+        }
+        depthAttachment.storeOp = depthUsedLater ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
         depthAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         depthAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
         depthAttachment.initialLayout = draw->depthClear ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -1243,10 +1264,13 @@ private:
             sm.pCode = reinterpret_cast<const uint32_t*>(code.data());
             VK_CHECK(vkCreateShaderModule(dev.device, &sm, nullptr, &modules[i]));
         }
-        const VkPipelineShaderStageCreateInfo stageInfos[2] = {
+        VkPipelineShaderStageCreateInfo stageInfos[2] = {
             {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, modules[0], "main", nullptr},
             {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, modules[1], "main", nullptr}};
         // Falcor's PackedStaticVertexData: position (3 floats), packed normal and tangent (3 floats), texture coordinate (2 floats).
+        // One interleaved vertex buffer, as Falcor has it. Positions and texture coordinates in tight buffers
+        // of their own, which the vendor's material recommends for the binning stage, made no measurable
+        // difference on the Maleoon 955 (bathroom 2.90-2.98 ms against 2.95 ms, sponza 3.90 against 4.05).
         const VkVertexInputBindingDescription vertexBindings[2] = {{0, vertexStride, VK_VERTEX_INPUT_RATE_VERTEX}, {1, 4, VK_VERTEX_INPUT_RATE_INSTANCE}};
         std::vector<VkVertexInputAttributeDescription> vertexAttributes;
         for (const auto& [attribute, location] : p.inputs)
@@ -1306,12 +1330,86 @@ private:
         ci.layout = p.layout;
         ci.renderPass = p.renderPass;
         VK_CHECK(vkCreateGraphicsPipelines(dev.device, VK_NULL_HANDLE, 1, &ci, nullptr, &p.pipeline));
+        if (p.opaqueStage)
+        {
+            const std::vector<char> code = readFile(dir + "/spirv/" + p.name + ".opaque.ps.spv");
+            VkShaderModuleCreateInfo sm = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            sm.codeSize = code.size();
+            sm.pCode = reinterpret_cast<const uint32_t*>(code.data());
+            VkShaderModule opaque = VK_NULL_HANDLE;
+            VK_CHECK(vkCreateShaderModule(dev.device, &sm, nullptr, &opaque));
+            stageInfos[1].module = opaque;
+            VK_CHECK(vkCreateGraphicsPipelines(dev.device, VK_NULL_HANDLE, 1, &ci, nullptr, &p.opaquePipeline));
+            vkDestroyShaderModule(dev.device, opaque, nullptr);
+        }
         for (VkShaderModule m : modules) vkDestroyShaderModule(dev.device, m, nullptr);
     }
 
+    /// The bounds of each entry of `geometry` in its own space, from its vertices.
+    void computeGeometryBounds()
+    {
+        const char* vertices = buffers.at(vertexBuffer).as<char>();
+        std::map<std::pair<uint32_t, uint32_t>, std::array<float, 6>> known;   // instances of one mesh share it
+        geometryBounds.clear();
+        for (const Geometry& g : geometry)
+        {
+            const auto key = std::make_pair(g.vbOffset, g.vertexCount);
+            auto it = known.find(key);
+            if (it == known.end())
+            {
+                std::array<float, 6> b = {FLT_MAX, FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX};
+                for (uint32_t v = 0; vertices && v < g.vertexCount; v++)
+                {
+                    float position[3];
+                    std::memcpy(position, vertices + (size_t)(g.vbOffset + v) * vertexStride, sizeof(position));
+                    for (int k = 0; k < 3; k++)
+                    {
+                        b[k] = std::min(b[k], position[k]);
+                        b[3 + k] = std::max(b[3 + k], position[k]);
+                    }
+                }
+                it = known.emplace(key, b).first;
+            }
+            geometryBounds.push_back(it->second);
+        }
+    }
+
+    /// Whether geometry `index`, where its transform has it now, lies wholly outside one plane of the
+    /// view frustum (`viewProjection`: the camera's matrix, row by row; clip space with z from 0 to w).
+    bool outsideView(size_t index, const float* viewProjection) const
+    {
+        const std::array<float, 6>& b = geometryBounds[index];
+        if (b[0] > b[3]) return false;   // no vertices read: not judged
+        const float* m = &geometryTransforms[(size_t)geometry[index].id * 12];
+        int outside[6] = {0, 0, 0, 0, 0, 0};
+        for (int corner = 0; corner < 8; corner++)
+        {
+            const float local[3] = {b[(corner & 1) ? 3 : 0], b[(corner & 2) ? 4 : 1], b[(corner & 4) ? 5 : 2]};
+            float world[3], clip[4];
+            for (int r = 0; r < 3; r++) world[r] = m[r * 4] * local[0] + m[r * 4 + 1] * local[1] + m[r * 4 + 2] * local[2] + m[r * 4 + 3];
+            for (int r = 0; r < 4; r++)
+                clip[r] = viewProjection[r * 4] * world[0] + viewProjection[r * 4 + 1] * world[1] + viewProjection[r * 4 + 2] * world[2] + viewProjection[r * 4 + 3];
+            outside[0] += clip[0] < -clip[3];
+            outside[1] += clip[0] > clip[3];
+            outside[2] += clip[1] < -clip[3];
+            outside[3] += clip[1] > clip[3];
+            outside[4] += clip[2] < 0.0f;
+            outside[5] += clip[2] > clip[3];
+        }
+        for (int plane = 0; plane < 6; plane++)
+            if (outside[plane] == 8) return true;
+        return false;
+    }
+
 public:
-    /// One draw of a baked raster pass: every geometry instance of the bake, as the scene's buffers have
-    /// it now (the vertex stage takes the world matrices and the camera from the scene's block).
+    /// What the last draw of a raster pass drew, of `geometry.size()` instances and `sceneTriangles`.
+    uint32_t drawnGeometries = 0;
+    uint64_t drawnTriangles = 0, sceneTriangles = 0;
+
+    /// One draw of a baked raster pass: the geometry instances of the bake that can be in view, as the
+    /// scene's buffers have them now (the vertex stage takes the world matrices and the camera from the
+    /// scene's block). Falcor draws them all; leaving out what lies outside the view frustum changes no
+    /// pixel (NCR_REPLAY_NO_CULL=1 draws all, for comparing).
     void draw(VkCommandBuffer cb, Call& c)
     {
         Pass& p = passes.at(c.pass);
@@ -1328,26 +1426,52 @@ public:
         begin.clearValueCount = (uint32_t)clears.size();
         begin.pClearValues = clears.data();
         vkCmdBeginRenderPass(cb, &begin, VK_SUBPASS_CONTENTS_INLINE);
-        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p.pipeline);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout, 0, (uint32_t)c.sets.size(), c.sets.data(), 0, nullptr);
         const VkBuffer vertexBuffers[2] = {buffers.at(vertexBuffer).buffer, p.instanceIds.buffer};
         const VkDeviceSize offsets[2] = {0, 0};
         vkCmdBindVertexBuffers(cb, 0, 2, vertexBuffers, offsets);
-        int boundIndexType = -1;
-        for (const Geometry& g : geometry)
+        if (geometryBounds.size() != geometry.size())
         {
-            if (g.indexCount == 0)
+            computeGeometryBounds();
+            sceneTriangles = 0;
+            for (const Geometry& g : geometry) sceneTriangles += (g.indexCount ? g.indexCount : g.vertexCount) / 3;
+        }
+        static const bool cull = !(std::getenv("NCR_REPLAY_NO_CULL") && std::atoi(std::getenv("NCR_REPLAY_NO_CULL")) != 0);
+        const float* viewProjection = viewProj();
+        drawnGeometries = 0;
+        drawnTriangles = 0;
+        int boundIndexType = -1;
+        // With a fragment stage for geometry without an alpha test: that geometry first, with it, then the
+        // alpha-tested geometry (a stage that can discard switches the GPU's hidden surface removal off for
+        // its draw and the draws after it in the render pass).
+        for (int round = 0; round < (p.opaquePipeline ? 2 : 1); round++)
+        {
+            bool bound = false;
+            for (size_t i = 0; i < geometry.size(); i++)
             {
-                vkCmdDraw(cb, g.vertexCount, 1, g.vbOffset, g.id);
-                continue;
+                const Geometry& g = geometry[i];
+                if (p.opaquePipeline && (g.opaque != 0) != (round == 0)) continue;
+                if (cull && outsideView(i, viewProjection)) continue;
+                if (!bound)
+                {
+                    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (p.opaquePipeline && round == 0) ? p.opaquePipeline : p.pipeline);
+                    bound = true;
+                }
+                drawnGeometries++;
+                drawnTriangles += (g.indexCount ? g.indexCount : g.vertexCount) / 3;
+                if (g.indexCount == 0)
+                {
+                    vkCmdDraw(cb, g.vertexCount, 1, g.vbOffset, g.id);
+                    continue;
+                }
+                // 16-bit indices lie two to a 32-bit word of the scene's index buffer; ibOffset counts words.
+                if (boundIndexType != (int)g.index16)
+                {
+                    vkCmdBindIndexBuffer(cb, buffers.at(indexBuffer).buffer, 0, g.index16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+                    boundIndexType = (int)g.index16;
+                }
+                vkCmdDrawIndexed(cb, g.indexCount, 1, g.index16 ? g.ibOffset * 2 : g.ibOffset, (int32_t)g.vbOffset, g.id);
             }
-            // 16-bit indices lie two to a 32-bit word of the scene's index buffer; ibOffset counts words.
-            if (boundIndexType != (int)g.index16)
-            {
-                vkCmdBindIndexBuffer(cb, buffers.at(indexBuffer).buffer, 0, g.index16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
-                boundIndexType = (int)g.index16;
-            }
-            vkCmdDrawIndexed(cb, g.indexCount, 1, g.index16 ? g.ibOffset * 2 : g.ibOffset, (int32_t)g.vbOffset, g.id);
         }
         vkCmdEndRenderPass(cb);
     }

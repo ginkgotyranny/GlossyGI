@@ -166,6 +166,8 @@ public:
     /// The bake was made with the pass's primaryRaster: its G-buffer is rasterized (the baked raster passes
     /// GBufferDepth and GBufferRaster, drawn by the runtime) and no ray is traced per pixel.
     bool primaryRaster() const;
+    /// One line on the last frame's G-buffer draw (how much of the scene was in view), empty without one.
+    std::string rasterSummary() const;
     /// The specular cluster mode the bake was made in (the desktop's clusterMode): "ClusterReuse",
     /// "ClusterReuse+Rolling" or "ClusterRolling"; "K-Means" without cluster reuse.
     const char* clusterMode() const;
