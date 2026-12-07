@@ -19,6 +19,13 @@
 // masks. What a draw wrote is only read afterwards: the Maleoon does not store a block of a render
 // target again whose pixels the draw left as the draw before did (ohos/README.md).
 //
+// Diffuse GI from the baked table (diffuseGI = baked): the draw makes the G-buffer only, and the
+// recorded call DiffuseLookup reads the table for the rough pixels from it. Falcor runs that call
+// after the G-buffer; the runtime holds it back and gives it to the GPU when the host starts to wait
+// for the NPU (the training step's gradients or the render batch's inference, whichever comes
+// first), so the table is read while the networks run (State::deferredLookup; the setting
+// parallelLookup = 0 runs it in the recorded place).
+//
 // The cluster-reuse render path (NeuralRadiosity::clusterReuse) adds two host steps to the program:
 //   readcounts  the host waits for the GPU and reads the specular count the next passes are sized by
 //   saveprev    this frame's G-buffer and specular mask become the next frame's "previous" copies
@@ -290,6 +297,13 @@ struct Runtime::State
     // The bake was made with diffuseGI = baked: rough surfaces take their radiance from the table its
     // shaders read (NeuralRadiosity's DiffuseCache), and DiffNet is neither queried nor trained.
     bool diffuseBaked = false;
+    // The table's lookup for the rough pixels of the rasterized G-buffer (the recorded call
+    // DiffuseLookup) reads the G-buffer and the table and writes the colour of rough pixels; the
+    // networks' side reads and writes none of that until ResolvePass. So it need not run where Falcor,
+    // with one GPU for everything, recorded it: the frame holds it back (this pointer) and gives it to
+    // the GPU when the host is about to wait for the NPU (lookupBeside), which is time the GPU had
+    // nothing to do in. If no network runs in the frame it is dispatched before ResolvePass (lookupNow).
+    Call* deferredLookup = nullptr;
     // The render batch in windows (the recorded frame has the host step "windows"): the calls its loop is run with.
     bool windowed = false;
     Call* windowCompact = nullptr;    // CompactPass: the recorded first call, used for every window
@@ -803,6 +817,38 @@ struct Runtime::State
         return cb;
     }
 
+    /// The held-back lookup, started on the GPU now, in a command buffer of its own that nobody waits
+    /// for yet: call it when everything recorded so far is submitted and the host is about to work
+    /// without the GPU (the NPU's inference or training step). lookupDone() waits for it.
+    Device::Pending lookupBeside()
+    {
+        if (!deferredLookup) return {};
+        Call& call = *deferredLookup;
+        deferredLookup = nullptr;
+        VkCommandBuffer side = dev.begin();
+        bake.dispatch(side, call, call.dims[0], call.dims[1], call.dims[2], false);
+        return dev.submitAsync(side);
+    }
+
+    /// After the host's work: what the frame still has to wait for the lookup is its cost.
+    void lookupDone(Device::Pending& lookup)
+    {
+        if (!lookup) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        const double whole = dev.finish(lookup);
+        timings.push_back({format("DiffuseLookup beside the networks (%.2f ms from its submit), waited", whole), msSince(t0)});
+    }
+
+    /// The held-back lookup in the frame's own command buffer: nothing ran that it could go beside.
+    void lookupNow()
+    {
+        if (!deferredLookup) return;
+        Call& call = *deferredLookup;
+        deferredLookup = nullptr;
+        bake.dispatch(record(call.pass), call, call.dims[0], call.dims[1], call.dims[2], false);
+        if (options.perPass) flush();
+    }
+
     // Mask -> compacted index, and the count into the batch's counts (NeuralRadiosity::computeBatchCounts).
     void prefixSumGpu(const std::string& role, bool spec, uint32_t count)
     {
@@ -904,11 +950,14 @@ struct Runtime::State
             if (specCount) t.encodeSpec.dispatch(c, EncodePush{specCount, 0, inferShift}, specCount);
             if (diffCount) t.encodeDiff.dispatch(c, EncodePush{diffCount, diffInputBase, inferShift}, diffCount);
             flush();
+            // The GPU is free until the outputs come back: the table's lookup for the rough pixels goes here.
+            Device::Pending lookup = specCount + diffCount != 0 ? lookupBeside() : Device::Pending{};
             const auto t0 = std::chrono::steady_clock::now();
             const uint32_t specTiles = (specCount + cfg::kTile - 1) / cfg::kTile, diffTiles = (diffCount + cfg::kTile - 1) / cfg::kTile;
             if (specCount) backend->infer(true, tiles(t.specX), tiles(t.specY), specTiles);
             if (diffCount) backend->infer(false, tiles(t.diffX), tiles(t.diffY), diffTiles);
             timings.push_back({"MLPs (" + b.role + "), " + std::to_string(specTiles) + " + " + std::to_string(diffTiles) + " tiles", msSince(t0)});
+            lookupDone(lookup);
             c = record("outputs to rows (" + b.role + ")");
             if (specCount) t.decodeSpec.dispatch(c, DecodePush{specCount, 0}, specCount);
             if (diffCount) t.decodeDiff.dispatch(c, DecodePush{diffCount, diffOutputBase}, diffCount);
@@ -973,6 +1022,9 @@ struct Runtime::State
             std::printf("  (learning rate %.4g, EMA decay %.5g)\n", learningRate, emaDecay);
         }
 
+        // The GPU is free until the gradients come back (the frame's training step runs inside the render
+        // part, after the G-buffer: the table's lookup for the rough pixels can go here).
+        Device::Pending lookup = lookupBeside();
         auto t0 = std::chrono::steady_clock::now();
         std::string tileNote;
         for (const Job& j : jobs)
@@ -986,6 +1038,7 @@ struct Runtime::State
             tileNote += (tileNote.empty() ? "" : " + ") + std::to_string(j.tiles);
         }
         timings.push_back({"MLP gradients (" + b.role + "), " + tileNote + " tiles", msSince(t0)});
+        lookupDone(lookup);
 
         c = record("grid gradients (" + b.role + ")");
         bool anySpec = false;
@@ -1212,6 +1265,7 @@ struct Runtime::State
                 }
                 if (count != 0) inferRows(b, w.specCount, w.diffCount);
             }
+            lookupNow();   // if no network ran that it could go beside: ResolvePass shows what it writes
             dispatchWindowCall(*windowResolve, b, w, UINT32_MAX);
             begin += count;
         } while (begin < total);
@@ -1281,10 +1335,18 @@ struct Runtime::State
                     clusterHistoryValid = true;   // after this frame; prepare() has given the pass the value before it
                 }
                 if (dims[0] == 0) continue;   // nothing to do (a frame without specular pixels)
+                if (call.pass == "DiffuseLookup" && settings.parallelLookup && useTiles && !options.perPass)
+                {
+                    // Not here: beside the networks (lookupBeside), or before ResolvePass if none runs.
+                    deferredLookup = &call;
+                    continue;
+                }
+                if (call.pass == "ResolvePass") lookupNow();
                 const bool clusterCall = call.pass == "ClusterReproject" || call.pass == "ConeTraceScreen" || call.pass == "ClusterSpatialReuse";
                 {
                     // The same aid for the two compute passes a G-buffer comes from.
-                    const bool bench = options.perPass && std::getenv("NCR_BENCH_REPEAT") && (call.pass == "GBufferFinish" || call.pass == "FirstSmoothPass");
+                    const bool bench = options.perPass && std::getenv("NCR_BENCH_REPEAT") &&
+                                       (call.pass == "GBufferFinish" || call.pass == "FirstSmoothPass" || call.pass == "DiffuseLookup");
                     const int repeat = bench ? std::max(1, std::atoi(std::getenv("NCR_BENCH_REPEAT"))) : 1;
                     VkCommandBuffer c = record(call.pass + (repeat > 1 ? " x" + std::to_string(repeat) : ""));
                     for (int r = 0; r < repeat; r++) bake.dispatch(c, call, dims[0], dims[1], dims[2], clusterCall && clusterAlternate);
@@ -1367,6 +1429,7 @@ struct Runtime::State
                 fail("unknown host step " + what);
             }
         }
+        lookupNow();
         flush();
         lastCamera = bake.cameraHistory();
         haveLastCamera = true;
@@ -1495,6 +1558,7 @@ const Named kNamed[] = {
     NCR_SWITCH("animate", s.animate),
     NCR_SWITCH("cameraAnimated", s.cameraAnimated),
     NCR_SETTING("timeScale", s.timeScale, float),
+    NCR_SWITCH("parallelLookup", s.parallelLookup),
     NCR_SWITCH("trainSchedule", t.enabled),
     NCR_SETTING("trainLrHot", t.lrHot, float),
     NCR_SETTING("trainLrCold", t.lrCold, float),

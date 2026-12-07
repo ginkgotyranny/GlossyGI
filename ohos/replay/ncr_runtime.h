@@ -77,6 +77,10 @@ struct Settings
     bool animate = true;              // the scene's animation plays (Mogwai's clock)
     bool cameraAnimated = true;       // the camera follows its path (the camera's "Animated" box); off: setCamera()
     float timeScale = 1.0f;           // animation seconds per second
+    /// The runtime's own switch (the desktop has one GPU for both): the baked table's lookup for the
+    /// rough pixels (the call DiffuseLookup) is handed to the GPU while the networks run on the NPU,
+    /// instead of where the bake recorded it, after the G-buffer. Off: in the recorded place.
+    bool parallelLookup = true;
 };
 
 /// Falcor's online training schedule (NeuralRadiosity::updateTrainSchedule): a heat between 0 and 1

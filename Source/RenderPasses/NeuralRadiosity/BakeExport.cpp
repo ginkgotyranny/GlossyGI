@@ -857,7 +857,7 @@ void NeuralRadiosity::bakeExport(RenderContext* pRenderContext)
     baker.record("value numRHS {}", mNumRHS);
     baker.record("value clusterReuse {}", useClusterReuse() ? 1 : 0);
     // Diffuse GI from the baked table (diffuseGI = baked): the table's two buffers are bound to
-    // FirstSmoothPass and SampleRHS and travel with the bake like any other input (they are not
+    // DiffuseLookup (FirstSmoothPass without the rasterized G-buffer) and SampleRHS and travel with the bake like any other input (they are not
     // "named": a named buffer is one the passes write). What the runtime has to know is that no
     // batch has diffuse rows then.
     // The G-buffer by rasterization: the frame holds a draw (GBufferRaster) instead of FirstSmoothPass.

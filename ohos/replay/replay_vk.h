@@ -442,6 +442,43 @@ struct Device
         return ms;
     }
 
+    /// A command buffer the GPU is working on while the host does something else (submitAsync, finish).
+    struct Pending
+    {
+        VkCommandBuffer cb = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        std::chrono::steady_clock::time_point start;
+        explicit operator bool() const { return cb != VK_NULL_HANDLE; }
+    };
+
+    /// Submits without waiting. The caller must finish() it before it submits anything that depends on
+    /// it, and before the frame ends.
+    Pending submitAsync(VkCommandBuffer cb) const
+    {
+        VK_CHECK(vkEndCommandBuffer(cb));
+        Pending p;
+        p.cb = cb;
+        VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        VK_CHECK(vkCreateFence(device, &fi, nullptr, &p.fence));
+        VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cb;
+        p.start = std::chrono::steady_clock::now();
+        VK_CHECK(vkQueueSubmit(queue, 1, &si, p.fence));
+        return p;
+    }
+
+    /// Waits for a submitAsync and frees it. Returns the wall time since the submit.
+    double finish(Pending& p) const
+    {
+        VK_CHECK(vkWaitForFences(device, 1, &p.fence, VK_TRUE, 120ull * 1000 * 1000 * 1000));
+        const double ms = msSince(p.start);
+        vkDestroyFence(device, p.fence, nullptr);
+        vkFreeCommandBuffers(device, pool, 1, &p.cb);
+        p = {};
+        return ms;
+    }
+
     /// `attachment`: the image is also drawn into (a target of a baked raster pass, Bake::draw).
     Texture makeTexture(VkFormat format, uint32_t bytesPerPixel, uint32_t width, uint32_t height, uint32_t depth, uint32_t mips,
                         uint32_t layers, bool cube, bool storage, bool attachment = false) const

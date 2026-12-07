@@ -151,6 +151,7 @@ namespace
     const char kGBufferPrePass[] = "gbufferPrePass";
     const char kGBufferRasterFile[] = "RenderPasses/NeuralRadiosity/GBufferRaster.3d.slang";
     const char kGBufferFinishFile[] = "RenderPasses/NeuralRadiosity/GBufferFinish.cs.slang";
+    const char kDiffuseLookupFile[] = "RenderPasses/NeuralRadiosity/DiffuseLookup.cs.slang";
     // Diffuse GI from a baked table instead of the diffuse network (static scenes).
     const char kDiffuseGI[] = "diffuseGI";
     const char kDiffuseCachePath[] = "diffuseCachePath";
@@ -1332,6 +1333,7 @@ void NeuralRadiosity::setScene(RenderContext* pRenderContext, const ref<Scene>& 
     mpGBufferSingleVars = nullptr;
     mpGBufferSingleState = nullptr;
     mpGBufferFinish = nullptr;
+    mpDiffuseLookup = nullptr;
     mpConeTrace = nullptr;
     mpSpecPrimary = nullptr;
     mpClusterReproject = nullptr;
@@ -1713,7 +1715,6 @@ void NeuralRadiosity::gbufferRasterPass(RenderContext* pRenderContext, const Ren
         mpGBufferDepthState->setFbo(mpGBufferDepthFbo); // sets the viewport
         ShaderVar var = mpGBufferDepthVars->getRootVar();
         var["gGBufferRaster"]["frameDim"] = mFrameDim;
-        bindDiffuseCache(var["gGBufferRaster"]);
         mpScene->rasterize(pRenderContext, mpGBufferDepthState.get(), mpGBufferDepthVars.get(), cullMode);
         bakeDraw(mpGBufferDepthProgram, mpGBufferDepthVars, "GBufferDepth", {}, {}, "less", true, true);
     }
@@ -1736,7 +1737,6 @@ void NeuralRadiosity::gbufferRasterPass(RenderContext* pRenderContext, const Ren
 
         ShaderVar var = pVars->getRootVar();
         var["gGBufferRaster"]["frameDim"] = mFrameDim;
-        bindDiffuseCache(var["gGBufferRaster"]);
         mpScene->rasterize(pRenderContext, pState.get(), pVars.get(), cullMode);
         if (mGBufferPrePass)
             bakeDraw(mpGBufferRasterProgram, mpGBufferRasterVars, "GBufferRaster", targets, clears, "equal", false, false);
@@ -1761,6 +1761,24 @@ void NeuralRadiosity::gbufferRasterPass(RenderContext* pRenderContext, const Ren
         var["specIndex"] = mpRenderBatch->specIndex;
         mpScene->bindShaderData(var["gScene"]);
         executePass(pRenderContext, mpGBufferFinish, "GBufferFinish", uint3(mFrameDim, 1));
+    }
+    if (mDiffuseBaked && mpDiffuseLookup)
+    {
+        // Diffuse GI of the rough pixels, from the table: it reads the G-buffer only, and the network's
+        // side reads nothing it writes, so where it runs between here and ResolvePass does not matter.
+        // On one GPU it runs here. The phone's runtime moves it beside the NPU's inference
+        // (ohos/replay/ncr_runtime.cpp, the call named DiffuseLookup).
+        FALCOR_PROFILE(pRenderContext, "DiffuseLookup");
+        ShaderVar var = mpDiffuseLookup->getRootVar();
+        var["gDiffuseLookup"]["frameDim"] = mFrameDim;
+        bindDiffuseCache(var["gDiffuseLookup"]);
+        var["gActive"] = renderData.getTexture(kOutputActive);
+        var["gRasterColor"] = mpGBufferRasterColor;
+        var["gRoughness"] = renderData.getTexture(kOutputRoughness);
+        var["gNormal"] = renderData.getTexture(kOutputNormal);
+        var["gPrimaryPos"] = renderData.getTexture(kOutputPrimaryPos);
+        var["gColor"] = renderData.getTexture(kOutputColor);
+        executePass(pRenderContext, mpDiffuseLookup, "DiffuseLookup", uint3(mFrameDim, 1));
     }
 }
 
@@ -2624,6 +2642,13 @@ void NeuralRadiosity::updatePrograms(RenderContext* pRenderContext, const Render
         ProgramDesc desc = baseDesc;
         desc.addShaderLibrary(kGBufferFinishFile).csEntry("main");
         mpGBufferFinish = ComputePass::create(mpDevice, desc, defines, true);
+    }
+
+    if (!mpDiffuseLookup && mDiffuseBaked)
+    {
+        ProgramDesc desc = baseDesc;
+        desc.addShaderLibrary(kDiffuseLookupFile).csEntry("main");
+        mpDiffuseLookup = ComputePass::create(mpDevice, desc, defines, true);
     }
 
     if (!mpFirstSmoothPass)

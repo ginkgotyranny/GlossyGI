@@ -3,8 +3,9 @@
     One draw of the scene writes, for the surface each pixel's centre sees, everything the rest of
     the pipeline reads about it: where it is, its normal, albedo and roughness, the hit record the
     later passes reload its material from, and its colour so far (1 for a surface a network will
-    shade, the emitted radiance of an emitter, the baked table's answer for a rough surface with
-    diffuseGI = baked). No ray is traced. GBufferFinish.cs.slang then fills in what does not come
+    shade, the emitted radiance of an emitter, and with diffuseGI = baked the reflectance of a rough
+    surface, which DiffuseLookup.cs.slang multiplies the baked table's value into: the draw makes the
+    G-buffer and looks nothing up). No ray is traced. GBufferFinish.cs.slang then fills in what does not come
     from a surface (the sky, the view direction) and writes the masks. The targets are only read
     after the draw (GBufferFinish.cs.slang says why): the colour is drawn into a texture of its own
     and copied into gColor, which the later passes write.
@@ -63,12 +64,13 @@ import PrimaryVisibility;
 #define SPECULAR_ROUGHNESS_THRESHOLD NCR_SPECULAR_ROUGHNESS_THRESHOLD
 #endif
 
-// 1: a rough surface takes its radiance from the baked diffuse GI table (DiffuseCache.slang).
+// 1: a rough surface takes its radiance from the baked diffuse GI table. The lookup is a pass of its
+// own (DiffuseLookup.cs.slang); this one writes what that pass cannot get from the G-buffer.
 #ifndef DIFFUSE_CACHE
 #define DIFFUSE_CACHE 0
 #endif
 #if DIFFUSE_CACHE
-import DiffuseCache;
+import DiffuseCache;   // diffuseCacheReflectance; the table itself is not bound here
 #endif
 
 struct GBufferRaster
@@ -77,10 +79,6 @@ struct GBufferRaster
     static const float kSpecularRoughnessThreshold = SPECULAR_ROUGHNESS_THRESHOLD;
 
     uint2 frameDim = {};
-#if DIFFUSE_CACHE
-    // A member of this block, as in the compute passes (a block of its own left a pass without output on Vulkan).
-    DiffuseCache diffuseCache;
-#endif
 };
 
 ParameterBlock<GBufferRaster> gGBufferRaster;
@@ -96,7 +94,7 @@ struct GBufferVSOut
 /// The render targets, in the order the pass attaches them (NeuralRadiosity::gbufferRasterPass).
 struct GBufferPSOut
 {
-    float4 color : SV_TARGET0;            // the pass's own texture, copied to gColor: what the pixel shows before a network's answer is multiplied in
+    float4 color : SV_TARGET0;            // the pass's own texture, copied to gColor: what the pixel shows before a network's answer (or the table's, see gbufferOf) is multiplied in
     PackedHitInfo vbuffer : SV_TARGET1;   // gVBuffer: the triangle hit, as a ray would have returned it
     float4 pos : SV_TARGET2;              // gPos: where rays leave the surface from (the hit, offset along the normal)
     float4 normal : SV_TARGET3;           // gNormal: shading normal
@@ -188,9 +186,12 @@ GBufferPSOut gbufferOf(GBufferVSOut vsOut, uint triangleIndex)
     o.color = float4(1.f, 1.f, 1.f, 0.f);
     o.active = 1u;
 #if DIFFUSE_CACHE
-    // A rough pixel takes its radiance from the table and gets no network row (GBufferFinish writes no mask for it).
+    // A rough pixel takes its radiance from the table and gets no network row (GBufferFinish writes no
+    // mask for it). DiffuseLookup looks the table up, at primaryPos and the normal on the side the
+    // surface is seen from (diffuseCacheNormal), and multiplies by the reflectance, which depends on
+    // the material and the view and so comes from here: rgb, with 1 in alpha for a surface seen from behind.
     if (o.roughness > GBufferRaster::kSpecularRoughnessThreshold)
-        o.color.rgb = diffuseCacheReflectance(bsdfProperties, sd) * gGBufferRaster.diffuseCache.eval(sd.posW, diffuseCacheNormal(sd));
+        o.color = float4(diffuseCacheReflectance(bsdfProperties, sd), sd.frontFacing ? 0.f : 1.f);
 #endif
     return o;
 }

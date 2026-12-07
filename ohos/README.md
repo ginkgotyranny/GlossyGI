@@ -587,7 +587,9 @@ bash ohos/app/tools/deploy.sh --no-build --args "--scene=bathroom --diffuse-gi=b
 ```
 
 A table is two buffers of 32-bit words (hash keys, six RGB9E5 values per slot) that Falcor binds to
-FirstSmoothPass and SampleRHS as a member of their parameter blocks. The bake writes them like any
+the pass that reads it for the pixels (DiffuseLookup since 2026-12-07, see "The table's lookup
+beside the networks" below; FirstSmoothPass without the rasterized G-buffer) and to SampleRHS, as a
+member of their parameter blocks. The bake writes them like any
 other bound buffer and their uniforms (origin, cell size, slot count) with the blocks, so the
 runtime needs no code for the lookup: it runs in the baked SPIR-V. What the runtime does for it:
 
@@ -679,8 +681,9 @@ replaced by a draw of the scene and a small compute pass, and no ray is traced f
 
 | Pass | What it does |
 |---|---|
-| `GBufferRaster` (draw; `GBufferRaster.3d.slang`) | for the surface each pixel shows, into eight targets: colour before the networks, hit record, position, normal, albedo, roughness, primary position, active flag; with `diffuseGI` = `baked` also the table lookup of a rough pixel |
+| `GBufferRaster` (draw; `GBufferRaster.3d.slang`) | for the surface each pixel shows, into eight targets: colour before the networks, hit record, position, normal, albedo, roughness, primary position, active flag; it looks nothing up (with `diffuseGI` = `baked` the colour of a rough pixel is its reflectance, with 1 in alpha for a surface seen from behind) |
 | `GBufferFinish` (compute) | the sky's colour, the view direction, the diffuse and specular masks; copies the drawn colour into `gColor` |
+| `DiffuseLookup` (compute; only with `diffuseGI` = `baked`, since 2026-12-07) | for the rough pixels: reflectance x the table's value at the pixel's position and normal, into `gColor`; reads the G-buffer and the table only |
 
 The material must be evaluated once per pixel, not for every fragment the triangles cover, and the
 two kinds of GPU get there differently (pass property `gbufferPrePass`):
@@ -799,6 +802,75 @@ Both times all twenty-five scenes were baked in one go that day, one bake crashe
 anim, the bake right after bathroom's with the table, with an access violation in the baked frame
 and no dump. The same bake alone ran six times without a fault. Probably the GPU memory the process
 before it had not given back yet; not proven. `bake_scene.py --all` now tries a failed bake once more.
+
+#### The table's lookup beside the networks (2026-12-07)
+
+The user's design for the frame: the draw makes the G-buffer and nothing else; the pixels are sorted
+by roughness; the glossy ones go to the network, the rough ones to the baked table, *at the same
+time*; a last pass puts both into the picture.
+
+```
+GBufferRaster   position, normal, albedo, roughness, ...            (draw)
+GBufferFinish   masks by roughness: glossy pixels get a SpecNet row  (compute)
+      |-------------------------------------|
+ glossy pixels                          rough pixels
+ clusters, grid lookups (GPU)           DiffuseLookup (GPU): reflectance x table value
+ SpecNet (NPU)        <- the GPU is idle here: this is where DiffuseLookup runs
+      |-------------------------------------|
+ResolvePass     the network's answer into the glossy pixels; the rough ones hold the table's
+PostFilter, FXAA, display
+```
+
+A pixel is one or the other: a glossy pixel gets nothing from the table (SpecNet answers for all it
+reflects), a rough pixel nothing from a network.
+
+Until then the lookup sat in GBufferRaster's fragment stage, so the NPU could only start after it.
+Now it is a compute pass of its own, `DiffuseLookup.cs.slang`, which reads the G-buffer (position,
+normal, roughness, active flag, and the reflectance the draw left in its colour target, with the
+side the surface is seen from in alpha) and the table, and writes `gColor` for the rough pixels. It
+reads nothing the network's side writes and the network's side nothing it writes, up to
+ResolvePass. `DiffuseCacheTable.slang` holds the table and its lookup without the scene, so the pass
+binds no geometry and no material.
+
+| | Desktop (Falcor) | Phone (runtime) |
+|---|---|---|
+| Where the lookup runs | after GBufferFinish, in the frame's order: one GPU does everything, nothing to gain | held back (`State::deferredLookup`) and submitted in a command buffer of its own when the host starts to wait for the NPU: the training step's gradients or the render batch's inference, whichever comes first after the G-buffer (`lookupBeside`); the host waits for it when the NPU call returns (`lookupDone`) |
+| If no network runs in the frame | - | dispatched before ResolvePass (`lookupNow`) |
+| Switch | - | setting `parallelLookup` (default 1; `--set parallelLookup=0` runs it where the bake recorded it); with `--per-pass` it is not held back, so its own time can be measured |
+
+A bake from before (lookup in the draw) runs in this runtime as it did, and a new bake in an older
+runtime runs the lookup in the recorded place.
+
+**Checked.** The resolved colour of all 142,059 rough pixels of sponza's baked view is identical to
+the bit between a bake from before the split and one after it (PC runtime, the lookup beside the
+MLPs); Falcor's own picture differs from the one before by what two bakes of the same code differ
+(53.9 dB against 52.7 dB). Seven views of bathroom and sponza on the desktop: rough pixels against
+the path-traced reference as before the split to 0.03 dB. D3D12 against Vulkan, rough pixels: 59.9
+(sponza), 74.1 (bathroom), 66.4 dB (kitchen), as before. Phone, sponza with the table, 61 frames
+against Falcor's frame 60: same triangle in 99.978% of the pixels, 45.1 dB (44.7 dB before).
+
+**Time.** Each pass's own time in sponza with the table (`ohos/_build/s8/bench.sh`, the phone warm):
+GBufferRaster 4.8 ms (16.8 ms with the lookup inside; 4.2 ms in the bake with the network),
+GBufferFinish 0.6 ms, DiffuseLookup 11.8 ms. The work is the same; 11.8 ms of it can now be done
+while the GPU waited anyway. Frame time of the replayer on the phone, runs alternating between
+`parallelLookup=0` and 1 (the phone warms up over a session and the absolute times drift with it,
+so only neighbouring runs compare):
+
+| Scene (bake with the table), 61 frames | Lookup in the recorded place | Lookup beside the NPU | |
+|---|---|---|---|
+| sponza, online training | 174.1, 172.8, 174.4 ms | 162.9, 164.2, 163.2 ms | -10 ms; beside the training step (28 ms on the NPU), nothing left to wait for |
+| bathroom, online training | 275.0, 269.9 ms | 257.4, 256.8 ms | -15 ms |
+| cornell-box, online training (368 MB table) | 161.7, 160.8 ms | 144.8, 143.7 ms | -17 ms; the lookup takes 28 ms there, 10 ms of it are waited for after the NPU returns |
+| sponza, Render mode (no training) | 63.1, 64.0, 73.9, 90.2, 88.7 ms | 53.8, 60.9, 65.1, 82.2, 81.6 ms | -3 to -9 ms; the inference takes 8 ms, the lookup 13-14 ms, so 5-9 ms are waited for |
+
+What limits it: the GPU is free only while the NPU works, and only one of the frame's NPU calls is
+used. Where the lookup is longer than that call (cornell-box; any scene in Render mode) the rest
+is waited for. The lookups themselves are as slow as before (random reads into the table).
+
+The ten bakes with the table were made again and pushed, the HAP rebuilt; the app ran all ten
+without an error at 97-193 ms a frame (`ohos/_build/s8/tour_sheet.jpeg`; the day before 112-214 ms,
+at another temperature, so not a comparison). On the desktop (Vulkan, 1280x720, sponza with the
+table): GBufferDepth 0.17 + GBufferRaster 0.43 + GBufferFinish 0.14 + DiffuseLookup 0.20 ms.
 
 ### After a change of `NCRConfig.h`
 
@@ -1170,4 +1242,7 @@ triangle, was suspected first and is fine (test `load16`).
    The G-buffer by rasterization (2026-12-06): Falcor's two draws and the finishing pass replace
    FirstSmoothPass, baked and replayed like the compute passes; no ray for the G-buffer, mirrors
    are glossy surfaces (above).
+   The table's lookup beside the networks (2026-12-07): the draw makes the G-buffer only, the lookup
+   for the rough pixels is a pass of its own that the runtime gives to the GPU while the NPU works;
+   10-17 ms a frame in online training (above).
    Next, when frame rate matters again: sample counts for the phone, training across frames.

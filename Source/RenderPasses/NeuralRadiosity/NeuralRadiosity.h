@@ -724,6 +724,9 @@ private:
     ref<Texture> mpGBufferDepth;
     ref<Texture> mpGBufferRasterColor;   ///< The draw's colour target; GBufferFinish copies it into the colour output.
     ref<ComputePass> mpGBufferFinish;
+    /// `diffuseGI` = "baked": the table's value for the rasterized G-buffer's rough pixels, a pass of its
+    /// own that reads the G-buffer only (DiffuseLookup.cs.slang), so it can run beside the networks.
+    ref<ComputePass> mpDiffuseLookup;
     void gbufferRasterPass(RenderContext* pRenderContext, const RenderData& renderData);
 
     /// Diffuse GI without the diffuse network (`diffuseGI` = "baked", for static scenes): rough pixels

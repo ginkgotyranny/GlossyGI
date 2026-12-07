@@ -28,7 +28,7 @@ import Utils.Math.Ray;
 #define SPECULAR_ROUGHNESS_THRESHOLD NCR_SPECULAR_ROUGHNESS_THRESHOLD
 #endif
 
-// 1: rough pixels took their radiance from the baked diffuse GI table and get no network row.
+// 1: rough pixels take their radiance from the baked diffuse GI table (DiffuseLookup.cs.slang) and get no network row.
 #ifndef DIFFUSE_CACHE
 #define DIFFUSE_CACHE 0
 #endif
@@ -67,7 +67,9 @@ struct GBufferFinish
         float4 color = gRasterColor[pixel];
         const HitInfo hit = HitInfo(gVBuffer[pixel]);
         if (!hit.isValid()) color = float4(kUseEnvLight ? gScene.envMap.eval(ray.dir) : float3(0.f), 0.f);
-        gColor[pixel] = color;
+        // The colour's alpha is 0 (with diffuseGI = baked the draw uses it for a flag DiffuseLookup reads,
+        // and that pass then writes the rough pixels).
+        gColor[pixel] = float4(color.rgb, 0.f);
         gDir[pixel] = float4(active ? ray.dir : float3(0.f), 0.f);
 
         uint diffAct = (active && roughness > kSpecularRoughnessThreshold) ? 1 : 0;
