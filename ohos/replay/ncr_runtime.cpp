@@ -26,6 +26,13 @@
 // first), so the table is read while the networks run (State::deferredLookup; the setting
 // parallelLookup = 0 runs it in the recorded place).
 //
+// Training samples from the screen and the pool (NeuralRadiosity's trainSampling, where the table
+// shades the rough surfaces): the recorded frame has the call TrainSample where it had RandomSmooth,
+// and the G-buffer's steps before it. The pool's baked part is an input of the bake. The ring the pass
+// fills from the screen (named trainPool.seen) starts empty and is kept; the runtime counts the frames
+// it was written in and sets the pass's ring uniforms from the count, as NeuralRadiosity::trainSamplePass
+// does (State::prepare, poolSeenFrames). A frame that only trains still draws the G-buffer the samples come from.
+//
 // The cluster-reuse render path (NeuralRadiosity::clusterReuse) adds two host steps to the program:
 //   readcounts  the host waits for the GPU and reads the specular count the next passes are sized by
 //   saveprev    this frame's G-buffer and specular mask become the next frame's "previous" copies
@@ -304,6 +311,12 @@ struct Runtime::State
     // the GPU when the host is about to wait for the NPU (lookupBeside), which is time the GPU had
     // nothing to do in. If no network runs in the frame it is dispatched before ResolvePass (lookupNow).
     Call* deferredLookup = nullptr;
+    // Training samples from the screen and the pool (the call TrainSample): the ring's size, what a frame
+    // writes, the frames written so far, and the step of the call: the render steps before it are the
+    // G-buffer the samples are taken from, which a frame that only trains needs too.
+    bool poolSampling = false;
+    uint32_t poolSeenCapacity = 0, poolSeenPerFrame = 0, poolSeenFrames = 0;
+    size_t poolSampleStep = 0;
     // The render batch in windows (the recorded frame has the host step "windows"): the calls its loop is run with.
     bool windowed = false;
     Call* windowCompact = nullptr;    // CompactPass: the recorded first call, used for every window
@@ -349,6 +362,19 @@ struct Runtime::State
         bake.load();
         std::printf("bake %ux%u (Falcor frame %u) loaded in %.0f ms\n", bake.width, bake.height, bake.frameCount, msSince(start));
         diffuseBaked = bake.value("diffuseGI.baked", 0) != 0;
+        poolSampling = bake.value("trainPool.active", 0) != 0;
+        if (poolSampling)
+        {
+            poolSeenCapacity = (uint32_t)bake.value("trainPool.seenCapacity", 0);
+            poolSeenPerFrame = (uint32_t)bake.value("trainPool.seenPerFrame", 0);
+            if (poolSeenCapacity == 0 || !bake.hasBuffer("trainPool.seen")) fail("the bake's training sample pool has no ring (trainPool.seen)");
+            for (size_t i = 0; i < bake.program.size(); i++)
+                if (bake.program[i].isCall && bake.calls.at(bake.program[i].step).pass == "TrainSample") poolSampleStep = i;
+            std::printf("training samples: %u a frame from the screen (at most %u glossy pixels) and the pool (%u baked points, a ring of %u "
+                        "filled from the screen), no ray to find them\n",
+                        (uint32_t)bake.value("lhs.size", 0), (uint32_t)bake.value("trainPool.screenQuota", 0),
+                        (uint32_t)bake.value("trainPool.bakedCount", 0), poolSeenCapacity);
+        }
         outputTexture = bake.textureBoundAs("gColor");
 
         // The model: the bake's own state, or a checkpoint loaded the way Falcor loads one.
@@ -1121,6 +1147,18 @@ struct Runtime::State
         {
             setMember(call, "enableFXAA", (uint32_t)(settings.fxaa ? 1 : 0));
         }
+        else if (call.pass == "TrainSample")
+        {
+            // NeuralRadiosity::trainSamplePass: this frame writes poolSeenPerFrame slots from the cursor on and
+            // reads the slots written before. The runtime's ring starts empty whatever frame was baked.
+            const uint64_t written = (uint64_t)poolSeenFrames * poolSeenPerFrame;
+            const bool full = written >= poolSeenCapacity;
+            const uint32_t cursor = (uint32_t)(written % poolSeenCapacity);
+            setMember(call, "seenCursor", cursor);
+            setMember(call, "seenCount", full ? poolSeenCapacity - poolSeenPerFrame : (uint32_t)written);
+            setMember(call, "seenBase", full ? (cursor + poolSeenPerFrame) % poolSeenCapacity : 0u);
+            poolSeenFrames++;
+        }
         // The scene bounds, which positions are normalised by, follow the animation.
         if (bake.track.samples > 0)
         {
@@ -1295,7 +1333,11 @@ struct Runtime::State
         for (size_t index = 0; index < bake.program.size(); index++)
         {
             const Step& step = bake.program[index];
-            if (!(isTrainStep(step) ? trainPart : renderPart)) continue;
+            // The training samples come from this frame's G-buffer where the bake takes them from the screen:
+            // the render steps before the sampling call run in a frame that only trains as well.
+            const bool forSamples = poolSampling && trainPart && !renderPart && index < poolSampleStep && !isTrainStep(step) &&
+                                    !(step.isCall && bake.calls.at(step.step).pass == "DiffuseLookup");
+            if (!(isTrainStep(step) ? trainPart : renderPart) && !forSamples) continue;
             if (step.isCall)
             {
                 Call& call = bake.calls.at(step.step);

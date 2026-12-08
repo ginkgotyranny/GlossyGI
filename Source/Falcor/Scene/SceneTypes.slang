@@ -384,13 +384,29 @@ struct SplitIndexBuffer
     /// Returns bytes starting baseOffset*4 + byteIndex, handling the uint overflow
     /// for large buffers.
     /// expected usage is LoadUint16_t3(baseOffset, baseOffset*4 + index)
-    uint16_t3 Load16b(uint baseOffset, uint triangleIndex)
+    /// Local change (2026-12-07): the three 16-bit indices are taken out of two 32-bit loads instead
+    /// of one uint16_t3 load, and the function returns uint3. With the 16-bit load in the shader, the
+    /// Maleoon 955 driver (the OpenHarmony phone) returned wrong indices on the 32-bit path (Load32b)
+    /// as well, in a scene with both index formats: in SampleRHS, sponza's Buddha (32-bit indices,
+    /// 293,232 triangles) reloaded the shading data of other triangles for 98% of its triangles from
+    /// index 131,072 on and for none below 65,536, so the training paths that start on it found no
+    /// target (ohos/README.md, driver behaviour 7). The values are the same on every GPU (the desktop's
+    /// G-buffer and training samples are identical to the bit); an index's two bytes lie in one word,
+    /// since the offsets are even, and the index buffer is a whole number of words.
+    uint3 Load16b(uint baseOffset, uint triangleIndex)
     {
-        if (kBufferCount == 1)
-            return data[0].Load<uint16_t3>(baseOffset * 4 + triangleIndex * 6);
-        uint bufferIndex = baseOffset >> kBufferIndexOffset;
-        uint byteOffset = (baseOffset & kElementIndexMask) * 4;
-        return data[bufferIndex].Load<uint16_t3>(byteOffset + triangleIndex * 6);
+        uint bufferIndex = 0;
+        uint byteOffset = baseOffset * 4;
+        if (kBufferCount != 1)
+        {
+            bufferIndex = baseOffset >> kBufferIndexOffset;
+            byteOffset = (baseOffset & kElementIndexMask) * 4;
+        }
+        const uint address = byteOffset + triangleIndex * 6;
+        const uint aligned = address & ~3u;
+        const uint low = data[bufferIndex].Load(aligned);
+        const uint high = data[bufferIndex].Load(aligned + 4);
+        return (address & 2u) == 0u ? uint3(low & 0xffffu, low >> 16, high & 0xffffu) : uint3(low >> 16, high & 0xffffu, high >> 16);
     }
 
     uint3 Load32b(uint baseOffset, uint triangleIndex)

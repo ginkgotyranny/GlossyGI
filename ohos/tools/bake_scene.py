@@ -17,6 +17,9 @@ rough surfaces take their radiance from the table baked offline (bake_gi.bat <sc
 file <scene file>.dgi), which goes into the bake as two buffers, and the diffuse network is neither
 queried nor trained. Such a bake is a variant of its own, <variant>-dgi (static-dgi, anim-dgi), next
 to the one with the diffuse network; --all makes it for every scene file that has its table.
+Such a bake takes its training samples from the screen and the training sample pool
+(<scene file>.gsp, which bake_gi.bat makes with the table; trainSampling in CLAUDE.md), and the
+pool goes into the bake. Without the file Falcor bakes a pool from the camera alone and says so.
 
 Falcor runs headless on the Vulkan backend
 (the bake needs SPIR-V) with the pass properties of the project's defaults plus --props, and also

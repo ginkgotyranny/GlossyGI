@@ -15,6 +15,11 @@ Environment:
                        bake's random walks (default 32; a scene without animation has the one camera)
     NCR_GI_PROPS       more pass properties as a Python dict literal, e.g.
                        "{'diffuseCacheResolution': 1024, 'diffuseCacheSamplesPerCell': 8000}"
+    NCR_GI_POOL        1: bake the training sample pool instead (<scene file>.gsp: glossy surface
+                       points the camera can get to see, which the pass takes training samples
+                       from where the table shades the rough surfaces; TrainSample.cs.slang).
+                       The table must exist. bake_gi.bat runs this after the table, with
+                       NCR_STATIC_CAMERA_PATH=1 so that a static scene has its camera path too.
 """
 import os
 from falcor import *
@@ -52,9 +57,13 @@ points = sorted(set(points))
 m.removeGraph(probe)
 print(f"[bake_gi] {scene} at {bake_time} s, {len(points)} viewpoint(s)")
 
+pool = os.environ.get("NCR_GI_POOL", "0") == "1"
 props = {
     "diffuseGI": "baked",
-    "diffuseCacheRebake": True,
+    # The table's run leaves the pool alone, the pool's run reads the table.
+    "diffuseCacheRebake": not pool,
+    "trainSampling": "pool" if pool else "walk",
+    "trainPoolRebake": pool,
     "diffuseCacheViewpoints": "; ".join(f"{x:.6f} {y:.6f} {z:.6f}" for x, y, z in points),
     "renderMode": "idle",
 }

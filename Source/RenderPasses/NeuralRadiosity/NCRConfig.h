@@ -13,6 +13,9 @@
 #define NCR_NUM_CLUSTERS 4
 #define NCR_NUM_RHS_INIT 8
 #define NCR_BATCH_SIZE_INIT (1u << 15)
+// Training samples a frame where they come from the screen and the pool (trainSampling; every one a
+// glossy sample, where the walks' 32,768 gave 2,155 to 15,939).
+#define NCR_TRAIN_POOL_BATCH_SIZE (1u << 13)
 #define NCR_RS_RR_PROB 0.4f
 #define NCR_SPECULAR_ROUGHNESS_THRESHOLD 0.5f
 

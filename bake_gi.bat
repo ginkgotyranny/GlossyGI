@@ -13,6 +13,10 @@ rem            --time T                   scene time in seconds the scene is bak
 rem            --max-value N              upper bound of one sample's value (default none). For a scene whose table
 rem                                       shows bright dots: single samples far above anything lit directly. The
 rem                                       bound must lie above the scene's brightest lit surface, or that gets darker.
+rem            --pool-only                bake only the training sample pool (^<scene file^>.gsp), which is also baked
+rem                                       after the table: glossy surface points seen from the camera's path, from
+rem                                       which the pass takes its training samples without tracing a ray. It takes
+rem                                       seconds; bake it again after changing geometry or materials.
 rem
 rem The table is written next to the scene file (<scene file>.dgi) and read from there by
 rem every later run with --diffuse-gi baked. Bake again after changing geometry or lights.
@@ -36,6 +40,7 @@ set "SAMPLES="
 set "MAXVALUE="
 set "NCR_GI_TIME="
 set "NCR_GI_PROPS="
+set "POOLONLY="
 
 :argloop
 if "%~1"=="" goto argsdone
@@ -46,6 +51,7 @@ if /i "%A%"=="--resolution" ( set "RESOLUTION=%~2" & shift & shift & goto argloo
 if /i "%A%"=="--samples"    ( set "SAMPLES=%~2" & shift & shift & goto argloop )
 if /i "%A%"=="--time"       ( set "NCR_GI_TIME=%~2" & shift & shift & goto argloop )
 if /i "%A%"=="--max-value"  ( set "MAXVALUE=%~2" & shift & shift & goto argloop )
+if /i "%A%"=="--pool-only"  ( set "POOLONLY=1" & shift & goto argloop )
 if /i "%A%"=="anim"         ( set "VARIANT=anim" & shift & goto argloop )
 if /i "%A%"=="animation"    ( set "VARIANT=anim" & shift & goto argloop )
 if /i "%A%"=="static"       ( set "VARIANT=" & shift & goto argloop )
@@ -92,11 +98,26 @@ if defined NCR_GI_TIME echo  Time   : !NCR_GI_TIME! s
 echo ============================================
 
 pushd "%ROOT%"
-"%BIN%" --headless --device-type %DEVICE% --script "%ROOT%scripts\bake_diffuse_gi.py"
-set "RESULT=%ERRORLEVEL%"
-popd
+set "RESULT=0"
+if not defined POOLONLY (
+    "%BIN%" --headless --device-type %DEVICE% --script "%ROOT%scripts\bake_diffuse_gi.py"
+    set "RESULT=!ERRORLEVEL!"
+)
 if not exist "%SCENE_FILE%.dgi" (
-    echo Error: the bake wrote no table.
+    popd
+    echo Error: no table: %SCENE_FILE%.dgi
+    exit /b 1
+)
+rem The training sample pool: walks from points along the camera's path. A static scene file has the
+rem path of its animated variant behind this variable (scene-v4.pyscene).
+set "NCR_GI_POOL=1"
+set "NCR_STATIC_CAMERA_PATH=1"
+set "NCR_GI_PROPS="
+"%BIN%" --headless --device-type %DEVICE% --script "%ROOT%scripts\bake_diffuse_gi.py"
+if not "!ERRORLEVEL!"=="0" set "RESULT=!ERRORLEVEL!"
+popd
+if not exist "%SCENE_FILE%.gsp" (
+    echo Error: the bake wrote no training sample pool.
     exit /b 1
 )
 exit /b %RESULT%

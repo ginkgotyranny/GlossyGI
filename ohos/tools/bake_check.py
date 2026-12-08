@@ -87,8 +87,9 @@ def call_batch(bake, call):
     for record in call["binds"].values():
         if record[0] == "buffer":
             for batch in roles.get(int(record[1]), ()):
-                # "cluster" names the cluster-reuse state, which belongs to no batch.
-                if batch not in ("dummy", "cluster"):
+                # "cluster" names the cluster-reuse state and "trainPool" the training sample pool's ring,
+                # which belong to no batch.
+                if batch not in ("dummy", "cluster", "trainPool"):
                     votes[batch] = votes.get(batch, 0) + 1
     if not votes:
         return "-"

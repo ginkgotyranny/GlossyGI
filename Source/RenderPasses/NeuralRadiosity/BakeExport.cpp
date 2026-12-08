@@ -871,6 +871,21 @@ void NeuralRadiosity::bakeExport(RenderContext* pRenderContext)
         baker.record("value diffuseGI.cellSize {}", mDiffuseCache.info().cellSize);
         baker.record("value diffuseGI.resolution {}", mDiffuseCache.info().resolution);
     }
+    // Training samples from the screen and the pool (TrainSample instead of RandomSmooth): the pool's
+    // baked part is an input like any bound buffer. The ring the pass fills from the screen is state:
+    // the replay starts it empty, keeps it, and counts the frames it was written in, from which the
+    // pass's ring uniforms follow (NeuralRadiosity::trainSamplePass). The G-buffer is drawn before the
+    // training samples are taken in such a frame.
+    baker.record("value trainPool.active {}", usePoolSampling() ? 1 : 0);
+    if (usePoolSampling())
+    {
+        baker.named("trainPool.seen", mpTrainPoolSeen);
+        baker.record("value trainPool.bakedCount {}", mTrainPoolBakedCount);
+        baker.record("value trainPool.seenCapacity {}", mTrainSeenCapacity);
+        baker.record("value trainPool.seenPerFrame {}", mTrainSeenPerFrame);
+        baker.record("value trainPool.seenFrames {}", mTrainSeenFrames);
+        baker.record("value trainPool.screenQuota {}", trainScreenQuota());
+    }
     if (useClusterReuse())
     {
         // The state the cluster-reuse passes keep from frame to frame. The replay starts it empty

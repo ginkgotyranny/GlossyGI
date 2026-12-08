@@ -727,6 +727,38 @@ private:
     /// `diffuseGI` = "baked": the table's value for the rasterized G-buffer's rough pixels, a pass of its
     /// own that reads the G-buffer only (DiffuseLookup.cs.slang), so it can run beside the networks.
     ref<ComputePass> mpDiffuseLookup;
+
+    /// Training samples without rays (`trainSampling`, TrainSamplePool.cpp; the user's design of
+    /// 2026-12-07): a fixed number of glossy samples a frame, most of them glossy pixels of the
+    /// frame's G-buffer (`trainScreenShare`), the rest from a pool of glossy surface points: one part
+    /// baked offline next to the scene ("<scene file>.gsp", `trainPoolSize` records), one a ring the
+    /// screen samples fill (`trainSeenCapacity`, `trainSeenPerFrame`). It stands in for RandomSmooth
+    /// where only the specular network trains (diffuseGI = baked) and the G-buffer is drawn; "auto"
+    /// uses it there, "walk" keeps RandomSmooth. The batch is then 8,192 samples unless `batchSize` says otherwise.
+    enum class TrainSampling { Auto, Walk, Pool };
+    TrainSampling mTrainSampling = TrainSampling::Auto;
+    float mTrainScreenShare = 0.8f;
+    uint32_t mTrainPoolSize = 1u << 16;
+    uint32_t mTrainSeenCapacity = 1u << 14;
+    uint32_t mTrainSeenPerFrame = 256;
+    std::string mTrainPoolPath;
+    bool mTrainPoolRebake = false;
+    bool mBatchSizeGiven = false;
+    ref<ComputePass> mpTrainSample;
+    ref<Buffer> mpTrainPoolBaked;
+    ref<Buffer> mpTrainPoolSeen;
+    uint32_t mTrainPoolBakedCount = 0;
+    /// Frames the ring was written in (its cursor and fill follow from it; the phone's runtime counts on).
+    uint32_t mTrainSeenFrames = 0;
+    /// The frame's G-buffer and render counts are there (the training samples need them before the render).
+    bool mRenderCountsPrepared = false;
+    bool poolSamplingWanted() const;
+    bool usePoolSampling() const;
+    uint32_t trainScreenQuota() const;
+    void prepareTrainPool(RenderContext* pRenderContext, const RenderData& renderData);
+    void bakeTrainPool(RenderContext* pRenderContext, const RenderData& renderData, std::vector<uint32_t>& records);
+    void trainSamplePass(RenderContext* pRenderContext, const RenderData& renderData);
+
     void gbufferRasterPass(RenderContext* pRenderContext, const RenderData& renderData);
 
     /// Diffuse GI without the diffuse network (`diffuseGI` = "baked", for static scenes): rough pixels

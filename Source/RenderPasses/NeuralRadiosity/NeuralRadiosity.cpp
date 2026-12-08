@@ -172,6 +172,13 @@ namespace
     const char kDiffuseCacheSeeds[] = "diffuseCacheSeeds";
     const char kDiffuseCacheBakeIfMissing[] = "diffuseCacheBakeIfMissing";
     const char kDiffuseCacheMaxValue[] = "diffuseCacheMaxValue";
+    const char kTrainSampling[] = "trainSampling";
+    const char kTrainScreenShare[] = "trainScreenShare";
+    const char kTrainPoolSize[] = "trainPoolSize";
+    const char kTrainPoolPath[] = "trainPoolPath";
+    const char kTrainPoolRebake[] = "trainPoolRebake";
+    const char kTrainSeenCapacity[] = "trainSeenCapacity";
+    const char kTrainSeenPerFrame[] = "trainSeenPerFrame";
 
     /// A warning about the diffuse GI table. Mogwai's default verbosity shows infos but not warnings
     /// (Logger::Level orders them that way), and these the user has to see: they also go to stdout.
@@ -455,6 +462,27 @@ NeuralRadiosity::NeuralRadiosity(ref<Device> pDevice, const Properties& props) :
             mDiffuseCacheBakeIfMissing = value;
         else if (key == kDiffuseCacheMaxValue)
             mDiffuseCacheMaxValue = value;
+        else if (key == kTrainSampling)
+        {
+            const std::string mode = value;
+            FALCOR_CHECK(mode == "auto" || mode == "walk" || mode == "pool", "NeuralRadiosity: trainSampling is 'auto', 'walk' or 'pool', not '{}'", mode);
+            mTrainSampling = mode == "walk" ? TrainSampling::Walk : mode == "pool" ? TrainSampling::Pool : TrainSampling::Auto;
+        }
+        else if (key == kTrainScreenShare)
+            mTrainScreenShare = value;
+        else if (key == kTrainPoolSize)
+            mTrainPoolSize = value;
+        else if (key == kTrainPoolPath)
+        {
+            const std::string path = value;
+            mTrainPoolPath = path;
+        }
+        else if (key == kTrainPoolRebake)
+            mTrainPoolRebake = value;
+        else if (key == kTrainSeenCapacity)
+            mTrainSeenCapacity = value;
+        else if (key == kTrainSeenPerFrame)
+            mTrainSeenPerFrame = value;
         else if (key == kRhsGlossyBounces)
             mRhsGlossyBounces = value;
         else if (key == kEnableTrainSchedule)
@@ -492,7 +520,10 @@ NeuralRadiosity::NeuralRadiosity(ref<Device> pDevice, const Properties& props) :
         else if (key == kNumKMeansItersRender)
             mNumKMeansItersRender = value;
         else if (key == kBatchSize)
+        {
             mBatchSizeInit = value;
+            mBatchSizeGiven = true;
+        }
         else if (key == kNumRHS)
             mNumRHSInit = value;
         else if (key == kRsRRProb)
@@ -650,6 +681,9 @@ NeuralRadiosity::NeuralRadiosity(ref<Device> pDevice, const Properties& props) :
     require(mNumSpecRaysTrain >= NCR_NUM_CLUSTERS && mNumSpecRaysTrain <= 1024 &&
         mNumSpecRaysRender >= NCR_NUM_CLUSTERS && mNumSpecRaysRender <= 1024, "Specular ray counts must be in [NUM_CLUSTERS, 1024].");
     require(mNumKMeansItersTrain > 0 && mNumKMeansItersRender > 0, "K-means iteration counts must be positive.");
+    // Samples from the screen and the pool are all glossy ones (of 32,768 walks 7-49% were): a
+    // quarter of the walks' number unless the batch size is given.
+    if (poolSamplingWanted() && !mBatchSizeGiven) mBatchSizeInit = NCR_TRAIN_POOL_BATCH_SIZE;
     require(mBatchSizeInit >= kModelBatchAlign && mBatchSizeInit % kModelBatchAlign == 0 && mNumRHSInit > 0 &&
         uint64_t(mBatchSizeInit) * mNumRHSInit <= uint64_t(UINT32_MAX) - kModelBatchAlign && mNumRHSInit <= UINT32_MAX / 8,
         "Batch size must be a positive multiple of 256, with a non-overflowing RHS count.");
@@ -747,6 +781,12 @@ Properties NeuralRadiosity::getProperties() const
     props[kDiffuseCacheSeeds] = mDiffuseCacheSeeds;
     props[kDiffuseCacheBakeIfMissing] = mDiffuseCacheBakeIfMissing;
     props[kDiffuseCacheMaxValue] = mDiffuseCacheMaxValue;
+    props[kTrainSampling] = mTrainSampling == TrainSampling::Walk ? "walk" : mTrainSampling == TrainSampling::Pool ? "pool" : "auto";
+    props[kTrainScreenShare] = mTrainScreenShare;
+    props[kTrainPoolSize] = mTrainPoolSize;
+    if (!mTrainPoolPath.empty()) props[kTrainPoolPath] = mTrainPoolPath;
+    props[kTrainSeenCapacity] = mTrainSeenCapacity;
+    props[kTrainSeenPerFrame] = mTrainSeenPerFrame;
     props[kRhsGlossyBounces] = mRhsGlossyBounces;
     props[kEnableTrainSchedule] = mEnableTrainSchedule;
     props[kTrainLrHot] = mTrainLrHot;
@@ -929,6 +969,8 @@ void NeuralRadiosity::execute(RenderContext* pRenderContext, const RenderData& r
     mVarsChanged = false;
 
     if (mDiffuseBaked && !mDiffuseCache.ready()) prepareDiffuseCache(pRenderContext, renderData);
+    if (poolSamplingWanted() && !mpTrainPoolBaked) prepareTrainPool(pRenderContext, renderData);
+    mRenderCountsPrepared = false;
 
     bakeBegin();
 
@@ -965,6 +1007,9 @@ void NeuralRadiosity::renderUI(Gui::Widgets& widget)
         widget.text(mDiffuseCache.ready()
             ? fmt::format("Diffuse GI: baked table, cell {:.4f}, {:.1f} MB", mDiffuseCache.info().cellSize, double(mDiffuseCache.tableBytes()) / (1024.0 * 1024.0))
             : std::string("Diffuse GI: baked table (not loaded yet)"));
+        if (usePoolSampling())
+            widget.text(fmt::format("Training samples: {} a frame, up to {} glossy pixels, the rest from the pool ({} baked points, ring of {})",
+                mBatchSize, trainScreenQuota(), mTrainPoolBakedCount, mTrainSeenCapacity));
     }
     if (widget.dropdown("Render Mode", mRenderMode))
     {
@@ -1297,6 +1342,9 @@ void NeuralRadiosity::setScene(RenderContext* pRenderContext, const ref<Scene>& 
 {
     mpScene = pScene;
     mDiffuseCache = {};
+    mpTrainPoolBaked = nullptr;
+    mpTrainPoolSeen = nullptr;
+    mpTrainSample = nullptr;
     mDiffuseCacheMotionWarned = false;
     mFullDiagnosticIO = false;
     mDiagnosticHistoryFrozen = false;
@@ -1334,6 +1382,7 @@ void NeuralRadiosity::setScene(RenderContext* pRenderContext, const ref<Scene>& 
     mpGBufferSingleState = nullptr;
     mpGBufferFinish = nullptr;
     mpDiffuseLookup = nullptr;
+    mpTrainSample = nullptr;
     mpConeTrace = nullptr;
     mpSpecPrimary = nullptr;
     mpClusterReproject = nullptr;
@@ -1510,6 +1559,9 @@ void NeuralRadiosity::logTrainSchedule(uint32_t events, bool heatRaised, float l
 
 void NeuralRadiosity::prepareRenderCounts(RenderContext* pRenderContext, const RenderData& renderData)
 {
+    // Once a frame: the training samples from the screen need the G-buffer and its counts before the render does.
+    if (mRenderCountsPrepared) return;
+    mRenderCountsPrepared = true;
     firstSmoothPass(pRenderContext, renderData);
     pRenderContext->submit(false);
     computeBatchCounts(pRenderContext, mpRenderBatch, mFrameDim.x * mFrameDim.y);
@@ -1586,8 +1638,14 @@ void NeuralRadiosity::train(RenderContext* pRenderContext, const RenderData& ren
 {
     // submit(false) between passes lets the GPU start while the CPU records the
     // rest of the segment (see render()).
-    // Sample random smooth points (LHS)
-    randomSmooth(pRenderContext, mpTrainLHSBatch);
+    // Sample random smooth points (LHS): by walks from the camera, or, where only the specular network
+    // trains, without a ray from the frame's glossy pixels and the pool (TrainSample.cs.slang).
+    if (usePoolSampling())
+    {
+        prepareRenderCounts(pRenderContext, renderData);
+        trainSamplePass(pRenderContext, renderData);
+    }
+    else randomSmooth(pRenderContext, mpTrainLHSBatch);
     pRenderContext->submit(false);
     // Sample RHS
     sampleRHS(pRenderContext);

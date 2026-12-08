@@ -872,6 +872,96 @@ without an error at 97-193 ms a frame (`ohos/_build/s8/tour_sheet.jpeg`; the day
 at another temperature, so not a comparison). On the desktop (Vulkan, 1280x720, sponza with the
 table): GBufferDepth 0.17 + GBufferRaster 0.43 + GBufferFinish 0.14 + DiffuseLookup 0.20 ms.
 
+#### Training samples from the screen and a pool (2026-12-07)
+
+With the table only SpecNet trains, and RandomSmooth's walks from the camera were mostly wasted on
+it. A walk stops on any surface, so of a frame's 32,768 walks 51% (living-room) to 93% (dining-room)
+ended on a rough surface, which the table answers for; of those that ended on a glossy one, about a
+third were given a training direction from behind the surface (`randomTrainDir`, the issue left as
+it is on 2026-12-02) and found no target. The user's design for the samples, used where the table
+shades the rough surfaces and the G-buffer is drawn (pass property `trainSampling` = `auto`; `walk`
+keeps RandomSmooth):
+
+- a fixed number of glossy samples a frame, 8,192 (`NCR_TRAIN_POOL_BATCH_SIZE`, unless `batchSize`
+  is given), each one a glossy surface point seen from the side it can be seen from;
+- up to 80% of them (`trainScreenShare`) are glossy pixels of the frame's G-buffer, spread evenly over
+  them (stratified, one random offset a frame); a frame with fewer glossy pixels gives the rest to the
+  pool, so that the count stays;
+- the rest from a pool of glossy surface points: a part baked offline, and a ring that the screen
+  samples fill (256 a frame, `trainSeenPerFrame`; 16,384 slots, `trainSeenCapacity`), so that what the
+  camera has seen goes on being trained after it has turned away;
+- no ray is traced to find a sample (the user's choice for the scenes as they are, standing still;
+  adapting the pool to moving scenes is a deferred item: `ncr-doc/待定方案-训练样本池适配动态场景.md`).
+
+| | |
+|---|---|
+| The pool's bake | `bake_gi.bat <scene> [anim]` after the table, or alone with `--pool-only` (`scripts/bake_diffuse_gi.py` with `NCR_GI_POOL=1`; a static scene file gets the camera path of its animated variant through `NCR_STATIC_CAMERA_PATH=1`): walks from 32 points along the camera's path that pass rough surfaces and stop on glossy ones (`BakeSamplePool.cs.slang`), 65,536 hit records kept (`trainPoolSize`), 1.3 MB in `<scene file>.gsp`; 1.5-2.5 s; 37% (dining-room) to 94% of the walks end on a glossy surface. A run without the file bakes one from the camera alone and says so |
+| A frame | the G-buffer and the render batch's counts come before the training samples (`prepareRenderCounts`, once a frame, now from `train()`); `TrainSample.cs.slang` replaces RandomSmooth: a screen sample takes the pixel's position, view direction, normal, albedo and roughness from the G-buffer; a pool sample evaluates its hit record and gets a cosine-distributed view direction on the side the surface was seen from; a ring slot nobody wrote takes a baked record |
+| A record | five words: the packed hit and a flag word (valid, seen from behind); evaluated anew every frame, so a point follows its object |
+| The phone | the baked part is an input of the bake (`value trainPool.*`); the ring is named `trainPool.seen` and starts empty; the runtime counts the frames it was written in and sets the pass's ring uniforms as `trainSamplePass` does (`poolSeenFrames`); in Train mode it also runs the G-buffer steps before the sampling call |
+
+**Quality** (desktop, Vulkan, 1280x720, the seven views of `diffuse-gi-test` against the 16-bounce
+reference, glossy pixels; converged: 1,500 frames at the first view and 600 at each next one; after
+a jump: 600 and 30). The walks are the default with `randomTrainDir` on:
+
+| Scene | Converged: walks -> screen + pool | Views better | After a jump: walks -> screen + pool | Views better |
+|---|---|---|---|---|
+| bathroom | 27.33 -> 28.60 dB | 7 of 7 | 26.09 -> 26.27 dB | 5 of 7 |
+| bathroom2 | 23.56 -> 30.21 | 7 of 7 | 19.57 -> 24.97 | 7 of 7 |
+| cornell-box (six views with glossy pixels) | 25.29 -> 27.50 | 6 of 6 | 22.67 -> 25.44 | 6 of 6 |
+| dining-room | 23.32 -> 23.92 | 7 of 7 | 21.37 -> 22.73 | 7 of 7 |
+| kitchen | 26.49 -> 29.01 | 7 of 7 | 24.94 -> 26.59 | 7 of 7 |
+| living-room | 26.46 -> 28.14 | 7 of 7 | 24.61 -> 25.12 | 4 of 7 |
+| living-room-2 | 29.23 -> 30.05 | 7 of 7 | 27.53 -> 27.80 | 4 of 7 |
+| sibenik | 30.18 -> 31.89 | 7 of 7 | 27.88 -> 29.40 | 7 of 7 |
+| sponza | 27.14 -> 29.14 | 7 of 7 | 25.09 -> 26.45 | 7 of 7 |
+| veach-ajar | 24.31 -> 26.66 | 7 of 7 | 23.56 -> 24.99 | 6 of 7 |
+
+Rough pixels change by 0.12 dB at most (mean over the views). D3D12 gives what Vulkan gives (sponza 29.08 against 29.15 dB).
+
+**Where the gain comes from** (bathroom2, sponza, kitchen; walks with `randomTrainDir` off are a
+measurement only, the default is unchanged and the phone is not baked with it):
+
+| | walks | walks, `randomTrainDir` off | screen + pool | screen only (`trainScreenShare` 1) |
+|---|---|---|---|---|
+| Converged | 23.56 / 27.14 / 26.49 dB | 30.38 / 28.94 / 28.96 | 30.21 / 29.14 / 29.01 | - |
+| After a jump | 19.57 / 25.09 / 24.94 | 25.02 / 26.53 / 26.81 | 24.97 / 26.45 / 26.59 | 23.16 / 24.85 / 25.12 |
+
+So the quality over the walks comes from the samples no longer being trained from behind their
+surface, not from the weight on the screen: the walks start at the camera and so were mostly on the
+screen already. And the pool's share is needed: with screen samples alone a view is 1.5-1.8 dB worse
+30 frames after the camera got there, which is the user's reason for the pool. What the new sampling
+gives over walks with the direction fixed is the cost: no ray to find a sample, no rough sample
+thrown away, and a fixed count, which is a fixed number of NPU training tiles.
+
+**Time on the phone** (640x360, 61 frames of online training, runs alternating with a bake of the
+walks; the phone warms over a session, so only neighbouring runs compare):
+
+| Scene | Glossy samples of the walks (of 32,768) | Walks | Screen + pool (8,192) |
+|---|---|---|---|
+| bathroom static | 14,388 | 233.2, 233.6 ms | 179.9, 179.2 ms |
+| sponza anim | 12,391 | 171.6, 172.2, 172.3 ms | 144.5, 146.6, 147.2 ms |
+| dining-room anim | 2,155 | 132.6, 135.6 ms | 143.1, 141.5 ms |
+
+dining-room's walks found so few glossy samples that the fixed 8,192 cost more than they did. Per
+pass in sponza (`--per-pass`, so every figure has 1.2-1.5 ms of submit in it): RandomSmooth 9.4 ms ->
+TrainSample with the render prefix sums 2.7 ms; MLP gradients on the NPU 3-4 tiles, 29 ms -> 2 tiles,
+17 ms; SampleRHS 43 -> 46 ms (the walks' useful samples were about as many: of 12,391 glossy ones 38%
+found no target); training inputs, grid gradients and optimizers 14 -> 11 ms.
+
+Rays: finding the samples took about 85,000 a frame (32,768 walks, 2.6 segments each), now none. The
+targets (SampleRHS, eight paths a sample) are traced for 8,192 samples where the walks traced them for
+their useful glossy ones: fewer in bathroom and the living rooms, about as many in sponza, four times
+as many in dining-room.
+
+**Checked**: the PC runtime against Falcor, sponza: the same 8,192 samples in the baked frame, 44.1 dB
+after 61 frames; the phone against Falcor 43.5 dB after 61 frames (with the walks 44.2-44.3 dB), once
+driver behaviour 7 (below) was worked around, which this sampling brought to light (25.3 dB before:
+a sixth of the samples lie on sponza's Buddha). All twenty-five bakes were made again (the ten with
+the table with this sampling and their pools) and pushed, the app installed again (it was no longer
+on the phone); the app ran the ten with the table without an error at 104-166 ms a frame and the
+Buddha golden again (`ohos/_build/s8b/tour_sheet.jpeg`).
+
 ### After a change of `NCRConfig.h`
 
 The desktop keeps alternative presets next to the header (`NCRConfig-stage3.h` is the one before
@@ -1213,8 +1303,31 @@ reproduced by `ohos/probes/gpu`.
    colour into a texture of its own, which GBufferFinish copies into `gColor`, and clears each
    target to what a pixel without a surface must hold instead of completing it in a compute pass.
 
+7. **In a shader that loads both 16-bit and 32-bit indices, part of the 32-bit loads return wrong
+   indices** (2026-12-07; not reduced to a probe). Falcor's `Scene::getLocalIndices` loads a
+   triangle's three indices as `uint16_t3` or as `uint3`, by the mesh, wherever a scene has meshes of
+   both formats (a mesh of more than 65,535 vertices has 32-bit indices): bathroom2, living-room-2,
+   sibenik, sponza and veach-ajar. In SampleRHS, which reloads a training sample's shading data from
+   its hit record, a sample on sponza's Buddha (293,232 triangles, 32-bit indices) got the vertices of
+   another triangle for 98% of its triangles from index 131,072 on and for none below 65,536 (a
+   diagnostic bake wrote why each training path ended: the BSDF sample failed, because the reloaded
+   normal faced away from the view direction). Its eight paths found no target, so the network
+   learned black there; it was found when the sampling of the training samples from the screen
+   (above) put a sixth of the samples on the Buddha and the statue turned dark on the phone within 60
+   frames (25.3 dB against Falcor). The bakes made before show it in every scene with a large 32-bit
+   mesh, phone against the PC runtime, samples seen from the front without a target: sponza's Buddha
+   75% against 0.8% (triangles from 131,072 on), living-room-2 58% against 0%, veach-ajar's three
+   meshes of 78,176 triangles 9-51% against 0-1%, bathroom2 21% against 0%; meshes with 16-bit
+   indices 0.1-0.8% on both. So since the port began, the phone's training lost the samples on those
+   meshes. The rasterized G-buffer's fragment stage, which reloads the same data, was right (its
+   normals agree with Falcor's). `SplitIndexBuffer::Load16b` (`Source/Falcor/Scene/SceneTypes.slang`,
+   a local change to Falcor) now takes the three 16-bit indices out of two 32-bit loads: the same
+   values on every GPU (the desktop's G-buffer, training samples and paths are identical to the
+   bit), and the phone agrees with the PC runtime on every mesh of the four scenes (0-0.8% against
+   0-0.7%). All bakes were made again with it.
+
 A 16-bit index load at a byte offset that is not a multiple of four, as Falcor does for every odd
-triangle, was suspected first and is fine (test `load16`).
+triangle, was suspected first and is fine (test `load16`): it is the two formats in one shader.
 
 ## Stages
 
@@ -1245,4 +1358,7 @@ triangle, was suspected first and is fine (test `load16`).
    The table's lookup beside the networks (2026-12-07): the draw makes the G-buffer only, the lookup
    for the rough pixels is a pass of its own that the runtime gives to the GPU while the NPU works;
    10-17 ms a frame in online training (above).
+   Training samples from the screen and a pool (2026-12-07): with the table, a fixed 8,192 glossy
+   samples a frame from the G-buffer and a pool baked offline, no ray to find them; driver
+   behaviour 7 found and worked around on the way (above).
    Next, when frame rate matters again: sample counts for the phone, training across frames.
