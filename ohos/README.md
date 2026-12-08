@@ -949,6 +949,18 @@ TrainSample with the render prefix sums 2.7 ms; MLP gradients on the NPU 3-4 til
 17 ms; SampleRHS 43 -> 46 ms (the walks' useful samples were about as many: of 12,391 glossy ones 38%
 found no target); training inputs, grid gradients and optimizers 14 -> 11 ms.
 
+**4,096 samples a frame instead of 8,192** (`batchSize` 4096; measured 2026-12-07 at the user's
+request; the default is unchanged): desktop, the ten scenes, two network seeds per size, glossy
+pixels -0.23 dB converged (scenes -0.05 to -0.46 dB, 124 of 138 views worse) and -0.50 dB 30 frames
+after a camera jump (-0.15 to -0.75 dB, 130 of 138), where two seeds of one size differ by 0.1 dB;
+rough pixels unchanged. Phone, alternating runs: one NPU training tile instead of two (8-10 against
+17-20 ms) and a frame 19-21 ms shorter: Mate 90 Pro Max sponza 147 -> 126 ms; Mate 80 Pro (Kirin
+9030 Pro, Maleoon 935, used while the Mate 90 was not connected) sponza 146 -> 128, bathroom
+181 -> 162, dining-room 142 -> 122 ms. After 61 frames the phones and the PC runtime agree with
+Falcor at 41.5-41.9 dB against 43.5-44.1 dB with 8,192: the training is noisier, the runtimes are
+right (two PC runs of the 4,096 bake agree at 53.4 dB). The Mate 80 Pro runs the replayer as the
+Mate 90 does: the same agreement with Falcor (43.5 / 41.5 dB) and frame times within 2 ms.
+
 Rays: finding the samples took about 85,000 a frame (32,768 walks, 2.6 segments each), now none. The
 targets (SampleRHS, eight paths a sample) are traced for 8,192 samples where the walks traced them for
 their useful glossy ones: fewer in bathroom and the living rooms, about as many in sponza, four times
