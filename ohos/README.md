@@ -865,7 +865,8 @@ so only neighbouring runs compare):
 
 What limits it: the GPU is free only while the NPU works, and only one of the frame's NPU calls is
 used. Where the lookup is longer than that call (cornell-box; any scene in Render mode) the rest
-is waited for. The lookups themselves are as slow as before (random reads into the table).
+is waited for. The lookups themselves are as slow as before (random reads into the table; since
+2026-12-09 they are not: "The table in bricks" below).
 
 The ten bakes with the table were made again and pushed, the HAP rebuilt; the app ran all ten
 without an error at 97-193 ms a frame (`ohos/_build/s8/tour_sheet.jpeg`; the day before 112-214 ms,
@@ -973,6 +974,108 @@ a sixth of the samples lie on sponza's Buddha). All twenty-five bakes were made 
 the table with this sampling and their pools) and pushed, the app installed again (it was no longer
 on the phone); the app ran the ten with the table without an error at 104-166 ms a frame and the
 Buddha golden again (`ohos/_build/s8b/tour_sheet.jpeg`).
+
+#### The table in bricks: why the lookups were slow, and the layout that fixed it (2026-12-09)
+
+The user's question: with the baked table, the lookup takes long on the phone; why, and what to do
+about it. Measured in bathroom `static-dgi` (640x360), one dispatch of a pass = (ten dispatches in
+one command buffer - one) / 9, GPU and DDR frequency pinned (below):
+
+| | DiffuseLookup (92,423 rough pixels) | SampleRHS (65,536 paths, 62,859 of them end in a lookup) |
+|---|---|---|
+| as it was (hash table, 178 MB) | 22.9 ms | 27.3 ms, 19.6 ms of it the lookups (7.7 ms with `levelCount` 0 in its uniform block) |
+| the lookup's arithmetic alone (every read at index 0) | 0.25 ms | - |
+| the same shaders, a table of 11 MB (level 1 in level 0's place, so the same steps per lookup) | 1.0 ms | 11.5 ms |
+| that table's content spread over a 178 MB hash table | 3.6 ms | 26.0 ms |
+| **the brick layout, same values (23 MB)** | **0.73 ms** | **11.5 ms** |
+
+So the lookups were 42 ms of GPU time a frame, and nearly all of it was memory: not the hash, the
+modulo or the probe loop (a `%` per read costs nothing measurable), but where the reads land.
+`ohos/_build/s9/lookup_sim.py` replays the baked frame's lookups in numpy (it reproduces the bake's
+rough pixels to 2e-5): 17.8 reads a pixel, which the hash spreads over 435,642 different 64-byte
+lines on all 45,382 pages of the table. A test shader that reads 18 random words per rough pixel
+from a range of the table shows what that costs on this GPU:
+
+| range read from | 64 KB | 1 MB | 8 MB | 32 MB | 64 MB | 128 MB |
+|---|---|---|---|---|---|---|
+| time | 1.4 ms | 3.0 ms | 5.1 ms | 6.5 ms | 28.5 ms | 87-93 ms |
+
+A read costs 3-4 ns while the pass stays within about 32 MB and 17-50 ns beyond it. What counts is
+the memory touched, not the buffer's size or the span of addresses: 256 windows of 64 KB scattered
+over 128 MB (16 MB together) take 5.9 ms like 16 MB in one piece, 1,024 of them 42 ms, and the small
+table at the start of buffers of the original size is as fast as in small buffers. Neither the
+GPU's nor the DDR's frequency is the cause (pinned to their maxima, nothing changes).
+
+The table had been built for a desktop GPU, where none of this shows (DiffuseLookup 0.2 ms): an
+open-addressing hash table, half full, with six value slots per cell of which 1.0 to 1.4 hold a
+value. 84% of its bytes were empty, and the hash put neighbouring cells at unrelated places.
+
+**The layout now (`.dgi` version 4; `DiffuseCache.h` has it word by word, `DiffuseCacheTable.slang`
+reads it).** Two buffers of 32-bit words. `index` starts with a dense grid of bricks per level (a
+brick is 16^3 cells: 64^3 bricks at the finest level, 1 MB); a brick leads to a table of its 64
+sub-bricks of 4^3 cells, a sub-brick to a record that says which of the six faces have data and,
+per such face, where its values start and which of the 64 cells have one (a 64-bit mask in two
+words: the phone has no 64-bit integers). A cell's value is at the start plus the number of mask
+bits below its own. `values` holds the RGB9E5 words, those of one face of one sub-brick next to each
+other. Nothing is hashed or searched; the eight cells of a lookup lie in one or two sub-bricks, and
+the pixels next to it read the same words. The values, the weights and the order they are summed in
+are unchanged, so a lookup returns the same bits.
+
+| | hash table (version 3) | bricks (version 4) |
+|---|---|---|
+| the ten tables | 113-368 MB, 2.1 GB together | 13-42 MB (cornell-box 42, living-room 34, dining-room 33, living-room-2 33, the others 13-27), 0.28 GB together |
+| a `-dgi` bake on the phone | up to 600 MB | 113-289 MB |
+
+A variant with the walk to a sub-brick's record kept in local variables (two entries, to save the
+repeated reads of top grid, brick table and record) was twice as slow on the phone as reading them
+again for every corner (3.1-3.5 ms against 1.5-1.7 ms in the prototype): the reads it saves are
+cached ones, and the bookkeeping costs more.
+
+**Checked.** The packing against a second implementation (`ohos/_build/s9/pack_v4.py`, numpy): the
+ten upgraded files are the same to the byte. Falcor on Vulkan, the baked frame of all ten scenes
+against the bakes of 2026-12-07: every rough pixel (92,423 to 205,417 a scene) and every one of the
+65,536 RHS colours identical to the bit. The phone, bathroom, old bake against new: the same, to
+the bit. A bake of the table itself (cornell-box at resolution 128, whose gather passes read the
+table of the pass before): all values identical to the old code's, on Vulkan and on D3D12. D3D12
+against Vulkan on the rough pixels of bathroom, sponza and kitchen: 70.9, 60.4, 65.3 dB, as before.
+The runtime needed no change: the two buffers are inputs of the bake like any other.
+
+**A frame** (the phone's replayer, online training, 61 frames, old and new bake in turn):
+
+| | hash table | bricks | |
+|---|---|---|---|
+| bathroom | 178.2, 180.0 ms | 171.7, 172.2 ms | -7 ms |
+| sponza | 145.2, 146.8 ms | 142.2, 139.3 ms | -3 to -7 ms |
+| cornell-box | 99.8, 102.6 ms | 78.3, 81.8 ms | -21 ms (its lookup took 38 ms, 21 ms of it waited for after the NPU returned) |
+| bathroom, GPU and DDR frequency pinned | 159.6, 159.8 ms | 142.1, 139.7 ms | -19 ms |
+
+With the frequencies pinned the frame gets shorter by what the two passes save (16 ms in SampleRHS,
+and the 7-9 ms the frame waited for DiffuseLookup after the NPU's return). Left to the governor
+(`gpu_scene_aware`) it gets shorter by 7 ms: with less to do, the GPU is run more slowly, and every
+other step of the frame takes a little longer. The same shows the other way round: pinning alone
+makes the old frame 19 ms shorter. Not looked into further; an app that asks the system for a
+performance mode is the obvious next thing to try.
+
+The ten bakes with the table were made again (`bake_scene.py --all --diffuse-gi baked`) and pushed;
+the app, unchanged, ran all ten without an error at 73-146 ms a frame (`ohos/_build/s9/tour`:
+bathroom 134, bathroom2 137, cornell-box 73, dining-room 106, kitchen 96, living-room 112,
+living-room-2 146, sibenik 106, sponza 139, veach-ajar 111 ms; on 2026-12-07 it was 97-193 ms, on
+another day and at another temperature, so the table above is the comparison). One of the ten
+bakes died in Falcor with an access violation and ran at the second try (living-room, after
+kitchen's), as a bake after another has done before ("The G-buffer by rasterization"); six more
+bakes of living-room, two of them right after kitchen's, ran.
+
+**Measuring on the phone, as done here.** The shell over `hdc` is root. `/sys/class/devfreq/gpufreq`
+(235-933 MHz) and `ddrfreq` follow the load, so a pass measured in a light frame is slower than in a
+heavy one; `echo 933000000 > /sys/class/devfreq/gpufreq/min_freq` and `echo 4253000000 >
+.../ddrfreq/min_freq` pin them (235000000 and 418000000 are the defaults; put them back).
+`NCR_BENCH_PASS=<pass>` with `NCR_BENCH_REPEAT=10` and `--per-pass` repeats one pass's dispatch in
+its command buffer. After one `run_device.sh` a pass's SPIR-V or a buffer of the bake can be
+replaced in `/data/local/tmp/ncr_replay/bake` and the replayer run again from the shell; a variant
+of a pass compiles with `slangc -force-glsl-scalar-layout -profile spirv_1_4` to the uniform offsets
+Falcor's module has. `hdc file send` with a folder in the local path fails with exit code 0 and
+"[Fail]Not a directory": send from inside the folder and check the sizes on the phone (a first
+round of table swaps was void because of it). Scratch of this work: `ohos/_build/s9`.
 
 ### After a change of `NCRConfig.h`
 
@@ -1373,4 +1476,7 @@ triangle, was suspected first and is fine (test `load16`): it is the two formats
    Training samples from the screen and a pool (2026-12-07): with the table, a fixed 8,192 glossy
    samples a frame from the G-buffer and a pool baked offline, no ray to find them; driver
    behaviour 7 found and worked around on the way (above).
+   The table in bricks (2026-12-09): the baked table's lookups cost 42 ms of GPU time a frame in
+   bathroom because a hash spread them over 178 MB; in a layout that keeps neighbours together the
+   same lookups, with the same results to the bit, take 4.5 ms, and the tables are an eighth of the size.
    Next, when frame rate matters again: sample counts for the phone, training across frames.

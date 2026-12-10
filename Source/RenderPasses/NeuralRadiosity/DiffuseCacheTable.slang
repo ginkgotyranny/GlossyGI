@@ -19,24 +19,36 @@ float3 diffuseCacheFaceWeights(const float3 n)
     return w / (w.x + w.y + w.z);
 }
 
+/** The table: a sparse voxel grid of up to four levels, each cell with up to six values, one per axis
+    direction a surface in it can face (+x, -x, +y, -y, +z, -z).
+
+    Layout (DiffuseCache.h has it word by word, and why it is this): `index` starts with a dense grid
+    of bricks per level (16^3 cells a brick; 64^3 bricks at level 0, 16^3, 4^3, 1 above it). A brick
+    leads to a table of its 64 sub-bricks of 4^3 cells, a sub-brick to a record: which faces have
+    data, and per such face where its values start and a 64-bit mask of the cells that have one. A
+    cell's value is at the start plus the number of mask bits below its own. Nothing is hashed or
+    searched: the eight cells of a lookup lie in one or two sub-bricks, and the pixels next to it
+    read the same words. That is what the phone's GPU needs (a read is cheap only while the memory a
+    pass touches stays small), and it makes no difference to what a lookup returns.
+*/
 struct DiffuseCache
 {
+    /// The sum table of a bake (BakeDiffuse.cs.slang) marks an empty slot with it.
     static const uint kEmpty = 0xffffffffu;
+    /// Bricks along an axis of the finest level's top grid (DiffuseCache::kTopBricks).
+    static const uint kTopBricks = 64u;
 
     /// World position of the grid's corner.
     float3 origin;
     /// 1 / (edge of a level-0 cell).
     float invCellSize;
-    uint slotCount;
     uint levelCount;
-    /// Longest probe sequence of the table.
-    uint maxProbes;
     /// Returned where no level has data: the mean of all values.
     float3 fallback;
 
-    /// Per slot: level << 30 | z << 20 | y << 10 | x, or kEmpty.
-    StructuredBuffer<uint> keys;
-    /// Per slot six RGB9E5 values (+x, -x, +y, -y, +z, -z), kEmpty where a face has no data.
+    /// Top grids, brick tables and sub-brick records (32-bit words; an offset of 0 means "none").
+    StructuredBuffer<uint> index;
+    /// RGB9E5 values, the ones of a sub-brick's face next to each other.
     StructuredBuffer<uint> values;
 
     static float3 decode(uint v)
@@ -45,6 +57,7 @@ struct DiffuseCache
         return float3(float(v & 0x1ffu), float((v >> 9) & 0x1ffu), float((v >> 18) & 0x1ffu)) * scale;
     }
 
+    /// Hash of a cell key, for the sum table of a bake.
     static uint hash(uint key)
     {
         key *= 0x9e3779b1u;
@@ -52,20 +65,6 @@ struct DiffuseCache
         key *= 0x85ebca77u;
         key ^= key >> 13;
         return key;
-    }
-
-    /// Slot of a key, or kEmpty.
-    uint find(uint key)
-    {
-        uint slot = hash(key) % slotCount;
-        for (uint i = 0; i < maxProbes; i++)
-        {
-            const uint k = keys[slot];
-            if (k == key) return slot;
-            if (k == kEmpty) break;
-            slot = slot + 1 == slotCount ? 0 : slot + 1;
-        }
-        return kEmpty;
     }
 
     /** The table's value at a surface point.
@@ -80,11 +79,15 @@ struct DiffuseCache
         float3 result = float3(0.f);
         float remaining = 1.f;
         float scale = invCellSize;
+        // This level's top grid: where it starts in the index, and its bricks along an axis.
+        uint topOffset = 0u;
+        uint bricks = kTopBricks;
         for (uint level = 0; level < levelCount; level++)
         {
             const float3 c = (posW - origin) * scale - 0.5f;
             const float3 base = floor(c);
             const float3 f = c - base;
+            const float lastCell = float(bricks * 16u - 1u);
 
             float3 sum = float3(0.f);
             float weight = 0.f;
@@ -94,17 +97,31 @@ struct DiffuseCache
                 const float3 t = lerp(1.f - f, f, float3(o));
                 const float wc = t.x * t.y * t.z;
                 const float3 cell = base + float3(o);
-                if (wc <= 0.f || any(cell < 0.f) || any(cell > 1023.f)) continue;
+                if (wc <= 0.f || any(cell < 0.f) || any(cell > lastCell)) continue;
 
+                // Brick, sub-brick, record.
                 const uint3 ci = uint3(cell);
-                const uint slot = find((level << 30) | (ci.z << 20) | (ci.y << 10) | ci.x);
-                if (slot == kEmpty) continue;
+                const uint3 b = ci >> 4;
+                const uint brick = index[topOffset + (b.z * bricks + b.y) * bricks + b.x];
+                if (brick == 0u) continue;
+                const uint3 s = (ci >> 2) & 3u;
+                const uint record = index[brick + ((s.z << 4) | (s.y << 2) | s.x)];
+                if (record == 0u) continue;
+                const uint faces = index[record];
 
+                // The cell's bit in a face's mask (two words).
+                const uint bit = ((ci.z & 3u) << 4) | ((ci.y & 3u) << 2) | (ci.x & 3u);
+                const uint m = 1u << (bit & 31u);
                 for (uint a = 0; a < 3; a++)
                 {
-                    if (w[a] < 1e-3f) continue;
-                    const uint v = values[slot * 6 + face[a]];
-                    if (v == kEmpty) continue;
+                    if (w[a] < 1e-3f || ((faces >> face[a]) & 1u) == 0u) continue;
+                    // The face's three words: first value, mask low, mask high.
+                    const uint p = record + 1u + 3u * countbits(faces & ((1u << face[a]) - 1u));
+                    const uint word = index[p + 1u + (bit >> 5)];
+                    if ((word & m) == 0u) continue;
+                    uint rank = countbits(word & (m - 1u));
+                    if (bit >= 32u) rank += countbits(index[p + 1u]);
+                    const uint v = values[index[p] + rank];
                     sum += (wc * w[a]) * decode(v);
                     weight += wc * w[a];
                 }
@@ -119,6 +136,8 @@ struct DiffuseCache
                 if (remaining < 1e-3f) return result;
             }
             scale *= 0.25f;
+            topOffset += bricks * bricks * bricks;
+            bricks >>= 2;
         }
         return result + remaining * fallback;
     }

@@ -171,6 +171,7 @@ namespace
     const char kDiffuseCacheViewpoints[] = "diffuseCacheViewpoints";
     const char kDiffuseCacheSeeds[] = "diffuseCacheSeeds";
     const char kDiffuseCacheBakeIfMissing[] = "diffuseCacheBakeIfMissing";
+    const char kDiffuseCacheUpgrade[] = "diffuseCacheUpgrade";
     const char kDiffuseCacheMaxValue[] = "diffuseCacheMaxValue";
     const char kTrainSampling[] = "trainSampling";
     const char kTrainScreenShare[] = "trainScreenShare";
@@ -377,6 +378,12 @@ NeuralRadiosity::NeuralRadiosity(ref<Device> pDevice, const Properties& props) :
     for (const auto& [key, value] : props)
     {
         if (key == "clusterMode") continue; // Apply after reading legacy flags.
+        // Not in the chain below: MSVC nests each `else if` one block deeper and stops at its limit (C1061).
+        if (key == kDiffuseCacheUpgrade)
+        {
+            mDiffuseCacheUpgrade = value;
+            continue;
+        }
         if (key == kEnableTemporalSpecReuse)
             mEnableRenderSpecTemporalReuse = value;
         else if (key == kEnableClusterVisibilityCheck)
@@ -3336,6 +3343,29 @@ void NeuralRadiosity::prepareDiffuseCache(RenderContext* pRenderContext, const R
         const auto& info = mDiffuseCache.info();
         if (length(info.boundsMin - bounds.minPoint) > tolerance || length(info.boundsMax - bounds.maxPoint) > tolerance)
             warnDiffuseCache(fmt::format("NeuralRadiosity: the diffuse GI table '{}' was baked for other scene bounds; bake it again (bake_gi.bat).", path.string()));
+
+        // A file of the version before (a hash table, six to nine times the size) was packed as it was read.
+        // The values are the same; writing it back saves the packing at every start, and disk space.
+        if (mDiffuseCache.loadedVersion() != DiffuseCache::kFileVersion)
+        {
+            if (mDiffuseCacheUpgrade)
+            {
+                std::filesystem::path old = path;
+                old += fmt::format(".v{}", mDiffuseCache.loadedVersion());
+                std::error_code ec;
+                if (!std::filesystem::exists(old)) std::filesystem::copy_file(path, old, ec);
+                FALCOR_CHECK(!ec, "NeuralRadiosity: cannot keep the old diffuse GI table as '{}': {}", old.string(), ec.message());
+                mDiffuseCache.save(path);
+                fmt::print("NeuralRadiosity: diffuse GI table '{}' rewritten in version {} (the version {} file is kept as '{}')\n", path.string(),
+                    DiffuseCache::kFileVersion, mDiffuseCache.loadedVersion(), old.string());
+            }
+            else
+            {
+                fmt::print("NeuralRadiosity: diffuse GI table '{}' is a version {} file and was packed for this run; bake_gi.bat <scene> --upgrade "
+                           "rewrites it in version {} (same values, a fraction of the size).\n", path.string(), mDiffuseCache.loadedVersion(),
+                    DiffuseCache::kFileVersion);
+            }
+        }
     }
     mDiffuseCache.upload(mpDevice);
     logInfo("NeuralRadiosity: diffuse GI table '{}': {}", path.string(), mDiffuseCache.describe());

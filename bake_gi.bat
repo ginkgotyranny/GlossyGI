@@ -17,6 +17,9 @@ rem            --pool-only                bake only the training sample pool (^<
 rem                                       after the table: glossy surface points seen from the camera's path, from
 rem                                       which the pass takes its training samples without tracing a ray. It takes
 rem                                       seconds; bake it again after changing geometry or materials.
+rem            --upgrade                  bake nothing: rewrite a table file of an older version in the current
+rem                                       one (same values, a fraction of the size; the old file is kept as
+rem                                       ^<scene file^>.dgi.v3). A run reads an old file too, and packs it at every start.
 rem
 rem The table is written next to the scene file (<scene file>.dgi) and read from there by
 rem every later run with --diffuse-gi baked. Bake again after changing geometry or lights.
@@ -41,6 +44,7 @@ set "MAXVALUE="
 set "NCR_GI_TIME="
 set "NCR_GI_PROPS="
 set "POOLONLY="
+set "UPGRADE="
 
 :argloop
 if "%~1"=="" goto argsdone
@@ -52,6 +56,7 @@ if /i "%A%"=="--samples"    ( set "SAMPLES=%~2" & shift & shift & goto argloop )
 if /i "%A%"=="--time"       ( set "NCR_GI_TIME=%~2" & shift & shift & goto argloop )
 if /i "%A%"=="--max-value"  ( set "MAXVALUE=%~2" & shift & shift & goto argloop )
 if /i "%A%"=="--pool-only"  ( set "POOLONLY=1" & shift & goto argloop )
+if /i "%A%"=="--upgrade"    ( set "UPGRADE=1" & shift & goto argloop )
 if /i "%A%"=="anim"         ( set "VARIANT=anim" & shift & goto argloop )
 if /i "%A%"=="animation"    ( set "VARIANT=anim" & shift & goto argloop )
 if /i "%A%"=="static"       ( set "VARIANT=" & shift & goto argloop )
@@ -99,6 +104,18 @@ echo ============================================
 
 pushd "%ROOT%"
 set "RESULT=0"
+if defined UPGRADE (
+    if not exist "%SCENE_FILE%.dgi" (
+        popd
+        echo Error: no table: %SCENE_FILE%.dgi
+        exit /b 1
+    )
+    set "NCR_GI_UPGRADE=1"
+    "%BIN%" --headless --device-type %DEVICE% --script "%ROOT%scripts\bake_diffuse_gi.py"
+    set "RESULT=!ERRORLEVEL!"
+    popd
+    exit /b !RESULT!
+)
 if not defined POOLONLY (
     "%BIN%" --headless --device-type %DEVICE% --script "%ROOT%scripts\bake_diffuse_gi.py"
     set "RESULT=!ERRORLEVEL!"

@@ -9,16 +9,20 @@ using namespace Falcor;
 
 namespace
 {
-    /// Version 3: faces are weighted with n^8 (2: n^2), which a lookup has to match.
-    const char kMagic[8] = {'N', 'C', 'R', 'D', 'G', 'I', '3', '\0'};
+    /// Version 4: the brick layout (DiffuseCache.h). File: this header, then indexWords words of the index,
+    /// then valueCount values (all little-endian 32-bit words).
+    /// Version 3: faces are weighted with n^8 (2: n^2), which a lookup has to match; a hash table.
+    /// File: this header with slotCount and maxProbes in place of indexWords and valueCount, then slotCount
+    /// keys, then 6 * slotCount values. Still read: the values are the same, only their arrangement differs.
+    const char kMagic[8] = {'N', 'C', 'R', 'D', 'G', 'I', '4', '\0'};
+    const char kMagicHash[8] = {'N', 'C', 'R', 'D', 'G', 'I', '3', '\0'};
 
-    /// File: this header, then slotCount keys, then 6 * slotCount values (all little-endian 32-bit words).
     struct FileHeader
     {
         char magic[8];
-        uint32_t slotCount;
+        uint32_t indexWords;    // version 3: slotCount
         uint32_t levelCount;
-        uint32_t maxProbes;
+        uint32_t valueCount;    // version 3: maxProbes
         uint32_t iterations;
         float origin[3];
         float cellSize;
@@ -76,15 +80,106 @@ uint32_t DiffuseCache::hash(uint32_t key)
 
 uint32_t DiffuseCache::find(uint32_t key) const
 {
-    uint32_t slot = hash(key) % mInfo.slotCount;
-    for (uint32_t i = 0; i < mInfo.maxProbes; ++i)
+    uint32_t slot = hash(key) % mSlotCount;
+    for (uint32_t i = 0; i < mMaxProbes; ++i)
     {
         const uint32_t k = mKeys[slot];
         if (k == key) return slot;
         if (k == kEmpty) break;
-        slot = slot + 1 == mInfo.slotCount ? 0 : slot + 1;
+        slot = slot + 1 == mSlotCount ? 0 : slot + 1;
     }
     return kEmpty;
+}
+
+uint32_t DiffuseCache::topOffset(uint32_t level)
+{
+    uint32_t offset = 0;
+    for (uint32_t l = 0; l < level; ++l)
+    {
+        const uint32_t bricks = kTopBricks >> (2 * l);
+        offset += bricks * bricks * bricks;
+    }
+    return offset;
+}
+
+void DiffuseCache::pack()
+{
+    static_assert(kLevelStep == 4 && kBrickCells == 16 && kTopBricks >> (2 * (kMaxLevels - 1)) >= 1, "the index's shifts assume these");
+
+    // One entry per value, sorted the way the table stores them: level, brick (z, y, x), sub-brick, face, cell.
+    struct Entry
+    {
+        uint64_t key;
+        uint32_t value;
+    };
+    std::vector<Entry> entries;
+    entries.reserve(mKeys.size() / 2 + mKeys.size() / 8);
+    for (size_t slot = 0; slot < mKeys.size(); ++slot)
+    {
+        const uint32_t key = mKeys[slot];
+        if (key == kEmpty) continue;
+        const uint64_t level = key >> 30;
+        const uint32_t x = key & 1023u, y = (key >> 10) & 1023u, z = (key >> 20) & 1023u;
+        const uint64_t brick = ((z >> 4) << 12) | ((y >> 4) << 6) | (x >> 4);
+        const uint64_t sub = (((z >> 2) & 3u) << 4) | (((y >> 2) & 3u) << 2) | ((x >> 2) & 3u);
+        const uint64_t bit = ((z & 3u) << 4) | ((y & 3u) << 2) | (x & 3u);
+        for (uint64_t face = 0; face < 6; ++face)
+        {
+            const uint32_t value = mValues[slot * 6 + face];
+            if (value == kEmpty) continue;
+            entries.push_back({(level << 33) | (brick << 15) | (sub << 9) | (face << 6) | bit, value});
+        }
+    }
+    std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.key < b.key; });
+
+    const size_t count = entries.size();
+    mPacked.resize(count);
+    mIndex.assign(topOffset(kMaxLevels), 0u);
+    for (size_t i = 0; i < count;)
+    {
+        // A brick: its table of 64 words, then the records of its sub-bricks.
+        const uint64_t brickKey = entries[i].key >> 15;
+        const uint32_t level = uint32_t(brickKey >> 18);
+        const uint32_t bx = uint32_t(brickKey) & 63u, by = uint32_t(brickKey >> 6) & 63u, bz = uint32_t(brickKey >> 12) & 63u;
+        const uint32_t bricks = kTopBricks >> (2 * level);
+        const size_t brickOffset = mIndex.size();
+        mIndex[topOffset(level) + (bz * bricks + by) * bricks + bx] = uint32_t(brickOffset);
+        mIndex.resize(brickOffset + 64, 0u);
+        while (i < count && (entries[i].key >> 15) == brickKey)
+        {
+            const uint64_t subKey = entries[i].key >> 9;
+            const size_t record = mIndex.size();
+            mIndex[brickOffset + (subKey & 63u)] = uint32_t(record);
+            mIndex.push_back(0u);
+            uint32_t faces = 0;
+            while (i < count && (entries[i].key >> 9) == subKey)
+            {
+                const uint64_t faceKey = entries[i].key >> 6;
+                faces |= 1u << (faceKey & 7u);
+                const size_t first = i;
+                uint64_t mask = 0;
+                for (; i < count && (entries[i].key >> 6) == faceKey; ++i)
+                {
+                    mask |= uint64_t(1) << (entries[i].key & 63u);
+                    mPacked[i] = entries[i].value;
+                }
+                mIndex.push_back(uint32_t(first));
+                mIndex.push_back(uint32_t(mask));
+                mIndex.push_back(uint32_t(mask >> 32));
+            }
+            mIndex[record] = faces;
+        }
+    }
+    FALCOR_CHECK(mIndex.size() < (uint64_t(1) << 32) && count < (uint64_t(1) << 32), "DiffuseCache: the table is too large for 32-bit offsets");
+    mInfo.indexWords = uint32_t(mIndex.size());
+    mInfo.valueCount = uint32_t(count);
+
+    mKeys.clear();
+    mKeys.shrink_to_fit();
+    mValues.clear();
+    mValues.shrink_to_fit();
+    mSlotCount = 0;
+    mMaxProbes = 0;
 }
 
 void DiffuseCache::beginBake(const AABB& bounds, float cellSize, uint32_t levelCount)
@@ -110,7 +205,10 @@ void DiffuseCache::beginBake(const AABB& bounds, float cellSize, uint32_t levelC
     mKeys.clear();
     mValues.clear();
     mFloatValues.clear();
-    mpKeys = nullptr;
+    mIndex.clear();
+    mPacked.clear();
+    mLoadedVersion = 0;
+    mpIndex = nullptr;
     mpValues = nullptr;
 }
 
@@ -283,27 +381,28 @@ void DiffuseCache::finishBake(float minWeight, float denoise, uint32_t iteration
     for (uint32_t level = 0; level < levelCount; ++level)
         for (const Accum& acc : accums[level]) entries += stored(acc) ? 1 : 0;
 
-    // Half full: a lookup of a cell that is not there ends at the first empty slot.
-    mInfo.slotCount = uint32_t(std::max<uint64_t>(1024, entries * 2));
-    mInfo.maxProbes = 1;
-    mKeys.assign(mInfo.slotCount, kEmpty);
-    mValues.assign(size_t(mInfo.slotCount) * 6, kEmpty);
-    mFloatValues.assign(size_t(mInfo.slotCount) * 18, 0.f);
+    // A hash table to finish the bake in (eval below reads the coarser levels from it); pack() makes the
+    // table a lookup reads from it. Half full: a lookup of a cell that is not there ends at the first empty slot.
+    mSlotCount = uint32_t(std::max<uint64_t>(1024, entries * 2));
+    mMaxProbes = 1;
+    mKeys.assign(mSlotCount, kEmpty);
+    mValues.assign(size_t(mSlotCount) * 6, kEmpty);
+    mFloatValues.assign(size_t(mSlotCount) * 18, 0.f);
     for (uint32_t level = 0; level < levelCount; ++level)
     {
         for (size_t i = 0; i < cells[level].size(); ++i)
         {
             if (!stored(accums[level][i])) continue;
             const uint32_t key = (level << 30) | cells[level][i];
-            uint32_t slot = hash(key) % mInfo.slotCount;
+            uint32_t slot = hash(key) % mSlotCount;
             uint32_t probes = 1;
             while (mKeys[slot] != kEmpty)
             {
-                slot = slot + 1 == mInfo.slotCount ? 0 : slot + 1;
+                slot = slot + 1 == mSlotCount ? 0 : slot + 1;
                 ++probes;
             }
             mKeys[slot] = key;
-            mInfo.maxProbes = std::max(mInfo.maxProbes, probes);
+            mMaxProbes = std::max(mMaxProbes, probes);
         }
     }
 
@@ -365,15 +464,17 @@ void DiffuseCache::finishBake(float minWeight, float denoise, uint32_t iteration
     }
     mFloatValues.clear();
     mFloatValues.shrink_to_fit();
+    pack();
 }
 
 void DiffuseCache::save(const std::filesystem::path& path) const
 {
     FileHeader h = {};
     std::memcpy(h.magic, kMagic, sizeof(kMagic));
-    h.slotCount = mInfo.slotCount;
+    FALCOR_CHECK(!mIndex.empty(), "DiffuseCache: nothing to save");
+    h.indexWords = mInfo.indexWords;
     h.levelCount = mInfo.levelCount;
-    h.maxProbes = mInfo.maxProbes;
+    h.valueCount = mInfo.valueCount;
     h.iterations = mInfo.iterations;
     h.cellSize = mInfo.cellSize;
     h.minWeight = mInfo.minWeight;
@@ -403,8 +504,8 @@ void DiffuseCache::save(const std::filesystem::path& path) const
         std::ofstream file(partial, std::ios::binary | std::ios::trunc);
         if (!file) FALCOR_THROW("DiffuseCache: cannot write '{}'", partial.string());
         file.write(reinterpret_cast<const char*>(&h), sizeof(h));
-        file.write(reinterpret_cast<const char*>(mKeys.data()), mKeys.size() * sizeof(uint32_t));
-        file.write(reinterpret_cast<const char*>(mValues.data()), mValues.size() * sizeof(uint32_t));
+        file.write(reinterpret_cast<const char*>(mIndex.data()), mIndex.size() * sizeof(uint32_t));
+        file.write(reinterpret_cast<const char*>(mPacked.data()), mPacked.size() * sizeof(uint32_t));
         if (!file) FALCOR_THROW("DiffuseCache: writing '{}' failed", partial.string());
     }
     std::error_code ec;
@@ -422,20 +523,22 @@ bool DiffuseCache::load(const std::filesystem::path& path, std::string& error)
     }
     FileHeader h = {};
     file.read(reinterpret_cast<char*>(&h), sizeof(h));
-    if (!file || std::memcmp(h.magic, kMagic, sizeof(kMagic)) != 0)
+    const bool hashFile = file && std::memcmp(h.magic, kMagicHash, sizeof(kMagicHash)) == 0;
+    if (!file || (!hashFile && std::memcmp(h.magic, kMagic, sizeof(kMagic)) != 0))
     {
         error = "not a diffuse GI table of this version";
         return false;
     }
-    if (h.slotCount == 0 || h.levelCount == 0 || h.levelCount > kMaxLevels || !(h.cellSize > 0.f))
+    if (h.indexWords == 0 || h.levelCount == 0 || h.levelCount > kMaxLevels || !(h.cellSize > 0.f) || (!hashFile && h.indexWords < topOffset(kMaxLevels)))
     {
         error = "damaged header";
         return false;
     }
 
-    std::vector<uint32_t> keys(h.slotCount), values(size_t(h.slotCount) * 6);
-    file.read(reinterpret_cast<char*>(keys.data()), keys.size() * sizeof(uint32_t));
-    file.read(reinterpret_cast<char*>(values.data()), values.size() * sizeof(uint32_t));
+    // Version 4: the index and the values. Version 3: keys and six values per slot.
+    std::vector<uint32_t> first(h.indexWords), second(hashFile ? size_t(h.indexWords) * 6 : size_t(h.valueCount));
+    file.read(reinterpret_cast<char*>(first.data()), first.size() * sizeof(uint32_t));
+    file.read(reinterpret_cast<char*>(second.data()), second.size() * sizeof(uint32_t));
     if (!file)
     {
         error = "file is shorter than its header says";
@@ -443,9 +546,7 @@ bool DiffuseCache::load(const std::filesystem::path& path, std::string& error)
     }
 
     mInfo = {};
-    mInfo.slotCount = h.slotCount;
     mInfo.levelCount = h.levelCount;
-    mInfo.maxProbes = h.maxProbes;
     mInfo.iterations = h.iterations;
     mInfo.cellSize = h.cellSize;
     mInfo.minWeight = h.minWeight;
@@ -466,23 +567,45 @@ bool DiffuseCache::load(const std::filesystem::path& path, std::string& error)
         mInfo.cells[l] = h.cells[l];
         mInfo.faces[l] = h.faces[l];
     }
-    mKeys = std::move(keys);
-    mValues = std::move(values);
     mFloatValues.clear();
-    mpKeys = nullptr;
+    mAccumCell.clear();
+    mAccum.clear();
+    mpIndex = nullptr;
     mpValues = nullptr;
+    if (hashFile)
+    {
+        mKeys = std::move(first);
+        mValues = std::move(second);
+        mSlotCount = h.indexWords;
+        mMaxProbes = h.valueCount;
+        pack();
+        mLoadedVersion = 3;
+    }
+    else
+    {
+        mKeys.clear();
+        mValues.clear();
+        mIndex = std::move(first);
+        mPacked = std::move(second);
+        mInfo.indexWords = h.indexWords;
+        mInfo.valueCount = h.valueCount;
+        mLoadedVersion = kFileVersion;
+    }
     return true;
 }
 
 void DiffuseCache::upload(const ref<Device>& pDevice)
 {
-    FALCOR_CHECK(!mKeys.empty(), "DiffuseCache: nothing to upload");
-    mpKeys = pDevice->createStructuredBuffer(
-        sizeof(uint32_t), uint32_t(mKeys.size()), ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal, mKeys.data(), false
+    FALCOR_CHECK(!mIndex.empty(), "DiffuseCache: nothing to upload");
+    mpIndex = pDevice->createStructuredBuffer(
+        sizeof(uint32_t), uint32_t(mIndex.size()), ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal, mIndex.data(), false
     );
-    mpKeys->setName("NeuralRadiosity.DiffuseCacheKeys");
+    mpIndex->setName("NeuralRadiosity.DiffuseCacheIndex");
+    // A table without a value (nothing had enough samples) still needs a buffer to bind.
+    const uint32_t noValue = kEmpty;
     mpValues = pDevice->createStructuredBuffer(
-        sizeof(uint32_t), uint32_t(mValues.size()), ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal, mValues.data(), false
+        sizeof(uint32_t), std::max<uint32_t>(1u, uint32_t(mPacked.size())), ResourceBindFlags::ShaderResource, MemoryType::DeviceLocal,
+        mPacked.empty() ? &noValue : mPacked.data(), false
     );
     mpValues->setName("NeuralRadiosity.DiffuseCacheValues");
 }
@@ -491,11 +614,9 @@ void DiffuseCache::bind(const ShaderVar& var) const
 {
     var["origin"] = mInfo.origin;
     var["invCellSize"] = 1.f / mInfo.cellSize;
-    var["slotCount"] = mInfo.slotCount;
     var["levelCount"] = mInfo.levelCount;
-    var["maxProbes"] = mInfo.maxProbes;
     var["fallback"] = mInfo.fallback;
-    var["keys"] = mpKeys;
+    var["index"] = mpIndex;
     var["values"] = mpValues;
 }
 
@@ -510,9 +631,10 @@ std::string DiffuseCache::describe() const
         );
     }
     return fmt::format(
-        "resolution {}, {} samples in the last of {} passes, baked in {:.0f} s; {}; {} slots ({:.1f} MB), longest probe {}; mean value ({:.4f}, "
+        "resolution {}, {} samples in the last of {} passes, baked in {:.0f} s; {}; index {:.1f} MB + values {:.1f} MB{}; mean value ({:.4f}, "
         "{:.4f}, {:.4f})",
-        mInfo.resolution, mInfo.sampleCount, mInfo.gatherPasses + 1, mInfo.bakeSeconds, levels, mInfo.slotCount,
-        double(tableBytes()) / (1024.0 * 1024.0), mInfo.maxProbes, mInfo.fallback.x, mInfo.fallback.y, mInfo.fallback.z
+        mInfo.resolution, mInfo.sampleCount, mInfo.gatherPasses + 1, mInfo.bakeSeconds, levels, double(mIndex.size()) * 4.0 / (1024.0 * 1024.0),
+        double(mPacked.size()) * 4.0 / (1024.0 * 1024.0), mLoadedVersion == 3 ? " (packed from a version 3 file)" : "", mInfo.fallback.x,
+        mInfo.fallback.y, mInfo.fallback.z
     );
 }

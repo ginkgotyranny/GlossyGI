@@ -8,8 +8,8 @@
     (`diffuseCacheReflectance`), so texture detail comes from the material and the table only has
     to hold the lighting. The table knows no view direction.
 
-    Layout: a sparse voxel grid in an open-addressing hash table. A key is the cell's level
-    and integer coordinates; a slot holds six values, one per axis direction a surface in the
+    Layout: a sparse voxel grid, indexed by bricks (DiffuseCacheTable.slang). A cell holds up to
+    six values, one per axis direction a surface in the
     cell can face. A surface with normal n reads the three faces on n's side with the weights
     `diffuseCacheFaceWeights(n)` (the bake wrote its samples with the same weights), trilinearly
     between the eight nearest cell centres. Level l has cells 4^l times the finest size; a lookup

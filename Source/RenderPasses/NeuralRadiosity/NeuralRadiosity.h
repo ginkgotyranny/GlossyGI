@@ -776,6 +776,10 @@ private:
     /// file exists; it is what the offline bake passes.
     bool mDiffuseCacheRebake = false;
     bool mDiffuseCacheBakeIfMissing = false;
+    /// A table file of an older version is read and packed into the current layout at every start;
+    /// with `diffuseCacheUpgrade` the pass writes it back in the current version (the old file is
+    /// kept as "<file>.v3"). bake_gi.bat <scene> --upgrade does that; the values do not change.
+    bool mDiffuseCacheUpgrade = false;
     /// Finest cells along the longest axis of the scene's bounds (`diffuseCacheResolution`).
     uint32_t mDiffuseCacheResolution = 1024;
     uint32_t mDiffuseCacheLevels = DiffuseCache::kMaxLevels;

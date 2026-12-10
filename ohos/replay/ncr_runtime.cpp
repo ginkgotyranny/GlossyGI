@@ -1386,9 +1386,12 @@ struct Runtime::State
                 if (call.pass == "ResolvePass") lookupNow();
                 const bool clusterCall = call.pass == "ClusterReproject" || call.pass == "ConeTraceScreen" || call.pass == "ClusterSpatialReuse";
                 {
-                    // The same aid for the two compute passes a G-buffer comes from.
+                    // The same aid for the two compute passes a G-buffer comes from, or, with NCR_BENCH_PASS=<name>,
+                    // for that pass alone (one whose dispatch can be repeated: it must not count on from its own output).
+                    const char* benchPass = std::getenv("NCR_BENCH_PASS");
                     const bool bench = options.perPass && std::getenv("NCR_BENCH_REPEAT") &&
-                                       (call.pass == "GBufferFinish" || call.pass == "FirstSmoothPass" || call.pass == "DiffuseLookup");
+                                       (benchPass && *benchPass ? call.pass == benchPass
+                                                                : call.pass == "GBufferFinish" || call.pass == "FirstSmoothPass" || call.pass == "DiffuseLookup");
                     const int repeat = bench ? std::max(1, std::atoi(std::getenv("NCR_BENCH_REPEAT"))) : 1;
                     VkCommandBuffer c = record(call.pass + (repeat > 1 ? " x" + std::to_string(repeat) : ""));
                     for (int r = 0; r < repeat; r++) bake.dispatch(c, call, dims[0], dims[1], dims[2], clusterCall && clusterAlternate);
