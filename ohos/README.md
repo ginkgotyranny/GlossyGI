@@ -978,8 +978,9 @@ Buddha golden again (`ohos/_build/s8b/tour_sheet.jpeg`).
 #### The table in bricks: why the lookups were slow, and the layout that fixed it (2026-12-09)
 
 The user's question: with the baked table, the lookup takes long on the phone; why, and what to do
-about it. Measured in bathroom `static-dgi` (640x360), one dispatch of a pass = (ten dispatches in
-one command buffer - one) / 9, GPU and DDR frequency pinned (below):
+about it. Measured in bathroom `static-dgi` (640x360) on the Mate 80 Pro (Kirin 9030 Pro, Maleoon 935;
+the Mate 90 Pro Max was not connected that day), one dispatch of a pass = (ten dispatches in one
+command buffer - one) / 9, GPU and DDR frequency pinned (below):
 
 | | DiffuseLookup (92,423 rough pixels) | SampleRHS (65,536 paths, 62,859 of them end in a lookup) |
 |---|---|---|
@@ -1059,8 +1060,9 @@ performance mode is the obvious next thing to try.
 The ten bakes with the table were made again (`bake_scene.py --all --diffuse-gi baked`) and pushed;
 the app, unchanged, ran all ten without an error at 73-146 ms a frame (`ohos/_build/s9/tour`:
 bathroom 134, bathroom2 137, cornell-box 73, dining-room 106, kitchen 96, living-room 112,
-living-room-2 146, sibenik 106, sponza 139, veach-ajar 111 ms; on 2026-12-07 it was 97-193 ms, on
-another day and at another temperature, so the table above is the comparison). One of the ten
+living-room-2 146, sibenik 106, sponza 139, veach-ajar 111 ms, on the Mate 80 Pro; the tour of
+2026-12-07, 97-193 ms, ran on the Mate 90 Pro Max at another temperature, so the table above, one
+phone with old and new bakes in turn, is the comparison). One of the ten
 bakes died in Falcor with an access violation and ran at the second try (living-room, after
 kitchen's), as a bake after another has done before ("The G-buffer by rasterization"); six more
 bakes of living-room, two of them right after kitchen's, ran.
