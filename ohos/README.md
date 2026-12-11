@@ -1601,6 +1601,134 @@ bakes change.
 history differs by 0.84% of its bytes where the two-window bake's own replay differs by 1.02% (the ray
 budget's atomics). Scratch: `ohos/_build/s10`.
 
+### Four waits for the GPU a frame instead of nine (2026-12-10)
+
+The runtime replays Falcor's recorded frame, and it used to submit and wait for the GPU at every host
+step of it, i.e. wherever Falcor syncs with CUDA or reads a count back: nine times a frame in the baked
+mode. A submit that is waited for costs the phone about 1.4 ms beyond the GPU's own work (launch and
+wake-up), and the CPU and the GPU take turns where they could overlap. With the setting **`fewerSubmits`**
+(on by default; `--set fewerSubmits=0`, the app's `--set=fewerSubmits:0`, is the flow as it was) the frame
+waits only where the host or the NPU reads what the GPU wrote (`Runtime::State::flush` has the list):
+
+| wait | what is submitted | why it stays or goes |
+|---|---|---|
+| 1 | G-buffer, TrainSample, SampleRHS, the RHS batch's compaction | gone with the baked table: `infer rhs` read a count that is zero by construction (`knownEmpty`; the counter is still checked at the next wait) |
+| 2 | the RHS batch's encode pass, zero rows | gone with it |
+| 3 | ResolveBatch, the LHS batch, ConeTrace, SpecPrimary, ResolveRHS, CompactPass | **stays**: `readcounts render`, the specular count sizes the cluster passes' dispatches |
+| 4 | ClusterReproject, ConeTraceScreen, MirrorAlbedoHalf, ClusterSpatialReuse | gone: the training step needs the LHS counts, which wait 3 made readable (`countsPending` says when not); these passes go with wait 5 |
+| 5 | training inputs and targets | **stays**: the NPU reads the tiles |
+| 6 | grid gradients, the two grids' optimizers | not waited for (`flushAsync`): the CPU's MLP optimizer needs nothing from the GPU and runs meanwhile |
+| 7 | the render batch's encode | **stays**: the NPU reads the tiles |
+| 8 | outputs to rows, ResolvePass, post filters, previous-frame copies | not waited for where the caller asks (`Runtime::frame(seconds, leaveTail)`, the app): the display pass, submitted to the same queue, runs after it |
+| 9 | the app's tone mapping and copy to the swapchain image | **stays**; `Runtime::finishFrame()` after it closes what was left |
+
+The commands recorded and their order on the GPU are the same; a queue runs its submits in order, which
+is what lets a later submit depend on one that was not waited for. In the network mode waits 1 and 2 stay
+(the RHS batch has rows there).
+
+**Checked.** PC replayer, old against new flow, with two runs of one flow as the noise floor (the cluster
+history is not reproducible): bathroom `static-dgi` 31 frames, its network variant, a two-window bake of
+it, sponza `anim-dgi` and cornell-box `anim` (16 frames each): `trained.ckpt` identical to the byte in
+all five, `schedule.txt` equal, the final image 49.1-57.8 dB where two runs of one flow are 49.2-57.1 dB;
+frame 0 "agrees with Falcor" either way. The app on the Mate 80 Pro at frame 60, bathroom `static-dgi`,
+two runs each: `trained.ckpt` identical, image 67.4-68.8 dB against 68.2-68.5 dB.
+
+**Measured** in the app on the Mate 80 Pro (Maleoon 935), bathroom `static-dgi` 640x360, the frame
+timeline of frames 120-419, order off, on, on, off, then on with the GPU's and the memory's frequency
+pinned:
+
+| | frame (median) | GPU busy | CPU alone | all three waiting | waits | GPU frequency (mean of 100 samples) |
+|---|---|---|---|---|---|---|
+| `fewerSubmits` off | 131.7 / 131.1 ms | 87.6 / 87.3 ms | 18.3 / 17.7 ms | 9.5 / 9.4 ms | 9 | 463 / 473 MHz |
+| **on** | **115.5 / 113.9 ms** | 81.5 / 80.7 ms | 13.5 / 13.3 ms | 3.2 / 3.2 ms | 4 | 528 / 518 MHz |
+| on, frequencies pinned | 86.7 ms | 55.0 ms | 13.1 ms | 2.9 ms | 4 | 933 MHz |
+
+A frame is 16-17 ms shorter, more than the five waits alone (about 7 ms at 1.4 ms each): the CPU's MLP
+optimizer (2.5 ms) and the swapchain acquire now overlap GPU work, and the GPU's own time falls by about
+7%, with the same passes, while the governor gives it about 11% more frequency (the GPU stops less often
+in a frame). The app's log, frame plus present, 30-frame averages: 122-123 -> 105-106 ms (the frame's
+last passes are no longer waited for inside the runtime, so their time shows under present: compare the
+sum). One run each in other bakes, same measure: bathroom `static` (network) 245 -> 225 ms, sponza
+`anim-dgi` 131 -> 111 ms, cornell-box `anim` 209 -> 191 ms.
+
+**The driver's stall is rare, not gone**: in the 2,640 frames recorded that night four frames stalled
+at ConeTraceScreen's bind (52-77 ms), two with each flow; the 60-frame recordings of the morning had
+happened to hold none.
+
+Left: wait 3 could go with an indirect dispatch (the count stays on the GPU), and the display pass could
+hand over to the present with its semaphore instead of a fence the host waits for; neither is tried.
+`ohos/tools/timeline_chart.py` counts the waits and the submits not waited for, and takes a waited
+submit's cost as its time less the GPU's busy time in it. Scratch: `ohos/_build/s11` (`record4.sh` and
+`runs4` are the table above, `pc/cmp.py` the comparison of two replays, `verify_app.sh`, `others.sh`).
+
+### The GPU works while the NPU does (2026-12-10)
+
+With the waits reduced, the NPU's two jobs were still time the GPU sat out: 9.4 ms of training with only
+the table's lookup (1 ms) beside it, and 7.7 ms of inference with nothing. Two settings, both on by
+default and both resting on `fewerSubmits`, put GPU work there:
+
+- **`trainBesideCluster`**: the training step's inputs are encoded right after `readcounts render`, before
+  the cluster passes instead of after them, in a group of their own (`trainPrepare`); the cluster passes
+  (ClusterReproject, ConeTraceScreen, MirrorAlbedoHalf, ClusterSpatialReuse) and the table's lookup are
+  submitted behind it, the host waits for the first group only (`waitFor`) and starts the NPU on the
+  gradients while the GPU goes on (`trainStep`, `trainRun`). The order may change because the training
+  step reads the LHS batch and the grids' training copies, and the cluster passes touch neither. It
+  needs a recorded frame whose training part is complete when the render counts are read (every bake of
+  the Vulkan backend's deferred training step; `earlyTrainStep`, found at load, otherwise the old order).
+- **`encodePerTile`**: the render batch's grid lookups are one submit per NPU tile (`EncodeInputs` has a
+  `first` sample in its push constants; `NetworkBackend::infer` takes a first tile), none waited for at
+  the submit; the NPU takes a tile when its encode is done and the GPU encodes the next one meanwhile.
+  The kept command buffers of these groups go by a key with the tile's number (`record(name, key)`).
+
+**Checked.** PC replayer, five bakes (bathroom `static-dgi` 31 frames, its network variant, a two-window
+bake, sponza `anim-dgi`, cornell-box `anim`), the flow before against each setting alone and both:
+`trained.ckpt` identical to the byte in all fifteen comparisons, `schedule.txt` equal, the final image
+53.0-63.7 dB where two runs of the new flow are 52.9-64.5 dB; frame 0 "agrees with Falcor". The app at
+frame 60, two runs each: `trained.ckpt` identical, image 67.7 dB against 68.2-68.9 dB between two runs
+of one flow.
+
+**Measured** in the app on the Mate 80 Pro, bathroom `static-dgi` 640x360, frames 120-419, order before,
+both, first alone, second alone, both, before, then both with the frequencies pinned:
+
+| | frame (median) | GPU busy | GPU and NPU at once | NPU alone | waits | GPU frequency (mean of 100 samples) |
+|---|---|---|---|---|---|---|
+| before (`fewerSubmits` alone) | 116.0 / 113.7 ms | 81.4 / 80.5 ms | 1.0 ms | 16.1 ms | 4 | 524 / 520 MHz |
+| `trainBesideCluster` alone | 84.6 ms | 64.5 ms | 9.8 ms | 7.3 ms | 4 | 735 MHz |
+| `encodePerTile` alone | 109.2 ms | 80.0 ms | 5.7 ms | 12.2 ms | 5 | 542 MHz |
+| **both** | **79.5 / 78.9 ms** | 63.2 / 62.9 ms | 14.5 / 14.3 ms | 3.5 ms | 5 | 783 / 756 MHz |
+| both, frequencies pinned | 71.8 ms | 56.4 ms | 14.5 ms | 3.5 ms | 5 | 933 MHz |
+
+A frame is 35 ms shorter, where the overlap itself is 13 ms. The rest is the GPU's own time: the same
+passes take 17.6 ms less, because a GPU that no longer stops for the NPU's training gets about 47% more
+frequency from the governor (SampleRHS 18.9 -> 14.2 ms, PostFilterPass 6.2 -> 4.0 ms). The gap to pinned
+frequencies is 7 ms where it was 27 ms. The app's log, frame plus present: 102-108 -> 70-71 ms, pinned
+63-64 ms. Other bakes, one run each, frames 90-150 of the app's log, frame plus present: bathroom `static`
+(network; 2 + 2 inference tiles, four encode submits) 225 -> 186 ms, sponza `anim-dgi` 110 -> 90 ms,
+cornell-box `anim` 192 -> 157 ms; living-room-2 `anim-dgi` at frame 150, where its frame is still
+falling, 119 -> 95 ms. No errors in any.
+
+The NPU's inference of a tile is a little slower beside the GPU's encode (4.4 ms against 3.8 ms). What is
+left of the NPU's time alone is the last tile's inference: nothing in the frame is independent of it.
+The driver's bind stall showed in 5 of these 2,100 frames (22-74 ms), in both flows.
+`ohos/tools/timeline_chart.py` counts a wait where the host really sat on a fence (groups closed one
+after the other are one wait). Scratch: `ohos/_build/s11` (`record5.sh` / `runs5` are the table,
+`pc/verify2.sh`, `verify_app2.sh`, `others2.sh`).
+
+### The frustum culling reads a copy of the camera matrix (2026-12-10)
+
+`Bake::draw` tests every geometry's bounds against the view frustum before it records the G-buffer's
+draws, and it read the camera matrix for that straight from the scene block's mapped memory: 16 floats
+for each of 8 corners of each of bathroom's 852 geometries, from memory that is slow to read on the
+phone. It copies the matrix to the stack first now. Same culling (851 of 852 geometries), the G-buffer's
+eight targets identical to the bit on the PC.
+
+Mate 80 Pro, bathroom `static-dgi`, the app's frame timeline of frames 120-419, two packages that differ
+in this line only, order without, with, with, without: recording the draws 4.1 / 4.2 -> 2.3 / 2.4 ms of
+CPU time, **a frame 78.6 / 79.2 -> 76.2 / 76.0 ms** (70.2 ms with the frequencies pinned). The 4.5 ms the
+timeline page had named for the culling was the whole recording of the draws: reading the matrix was
+1.9 ms of it, and the 2.3 ms left is the loop's draw commands, 851 of them, recorded anew every frame
+(not looked at further). Scratch: `ohos/_build/s11` (`record6.sh`, `runs6`, `hap/`).
+
 ## Stages
 
 1. Device probes (done).
