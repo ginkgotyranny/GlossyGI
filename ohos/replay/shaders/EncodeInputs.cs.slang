@@ -33,6 +33,8 @@ struct Params
     uint count;      // samples
     uint rowBase;    // index of the first value of the first row in gRows (the diffuse rows of a shared buffer start after the specular ones)
     uint tileShift;  // log2 of the samples per tile
+    uint first;      // the first sample this dispatch encodes: thread i does sample first + i (a dispatch per NPU tile, so that
+                     // the NPU can take a tile while the GPU encodes the next); 0 for all samples in one dispatch
 };
 [[vk::push_constant]] ConstantBuffer<Params> gParams;
 
@@ -74,7 +76,7 @@ float4 clusterLookup(float3 pos, uint level)
 [numthreads(64, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID)
 {
-    const uint n = tid.x;
+    const uint n = gParams.first + tid.x;
     if (n >= gParams.count) return;
 
     // Everything after the encodings is copied as it is.

@@ -58,6 +58,7 @@
 
 #include <fstream>
 #include <map>
+#include <set>
 
 namespace replay
 {
@@ -197,7 +198,7 @@ uint32_t specDispatchItems(uint32_t previousSpecCount, uint32_t batchSize)
 }
 
 // Push constants of the runtime's own passes (ohos/replay/shaders).
-struct EncodePush { uint32_t count, rowBase, tileShift; };
+struct EncodePush { uint32_t count, rowBase, tileShift, first; };
 struct DecodePush { uint32_t count, rowBase; };
 struct TargetPush { uint32_t count, rowBase, tileShift, slots; float weight; };
 struct ScatterPush { uint32_t count, tileShift; float gradScale; };
@@ -363,6 +364,37 @@ struct Runtime::State
     std::map<std::string, VkCommandBuffer> groupCbs;   // one per group of passes, kept across frames
     bool keepCb = false;                               // the current one is kept, not freed at the submit
     std::string pendingNames;
+    // Groups the GPU was given without a wait (flushAsync), until settle(); and the batches whose counts
+    // are written by commands that are recorded but not yet run (the host must flush before it reads them).
+    struct AsyncGroup
+    {
+        std::string names;
+        Device::Pending pending;
+        uint64_t serial = 0;
+    };
+    std::vector<AsyncGroup> asyncGroups;   // in submit order
+    uint64_t asyncSerial = 0;
+    // One training step's work per network, from trainPrepare (which encodes the inputs) to trainRun.
+    struct TrainJob
+    {
+        bool spec;
+        uint32_t size, tiles, rows;   // samples, tiles of the training graph, samples the loss is normalised by
+        float weight;                 // of every sample in the target tiles (sampleWeight)
+        TrainNet* net;
+        Mlp* mlp;
+        uint32_t inputBase, targetBase;
+    };
+    std::vector<TrainJob> trainJobs;
+    Batch* trainJobsBatch = nullptr;
+    // Settings::trainBesideCluster: the recorded step ("readcounts render") after which the training step's
+    // inputs can be encoded (SIZE_MAX: the recorded frame does not allow it), its batch, and, within a
+    // frame, that this was done (the frame's training step then only runs the rest) and in which group.
+    size_t earlyTrainStep = SIZE_MAX;
+    std::string earlyTrainBatch;
+    bool trainEarly = false;
+    uint64_t trainInputsSerial = 0;
+    std::set<std::string> countsPending;
+    std::vector<Batch*> emptyBatchChecks;   // batches taken as empty without reading their counts: checked at the next wait
     std::vector<std::pair<std::string, double>> timings;   // of the frame being replayed
     double lastFrameMs = 0.0;
 
@@ -622,6 +654,24 @@ struct Runtime::State
             }
         }
         if (windowed && (!windowCompact || !windowResolve)) fail("the bake's render windows lack a CompactPass or ResolvePass call");
+        // Settings::trainBesideCluster needs a recorded frame in which the training batch is complete when
+        // the render counts are read: every step of the training part before "readcounts render", and the
+        // training step itself after it.
+        {
+            size_t readRender = SIZE_MAX, trainAt = SIZE_MAX, lastTrainPart = 0;
+            for (size_t i = 0; i < bake.program.size(); i++)
+            {
+                const Step& step = bake.program[i];
+                if (!step.isCall && step.host[0] == "readcounts" && step.host.at(1) == "render" && readRender == SIZE_MAX) readRender = i;
+                if (!step.isCall && step.host[0] == "train")
+                {
+                    if (trainAt != SIZE_MAX) trainAt = SIZE_MAX - 1;   // more than one training step: not this layout
+                    else { trainAt = i; earlyTrainBatch = step.host.at(1); }
+                }
+                else if (isTrainStep(step)) lastTrainPart = i;
+            }
+            if (readRender != SIZE_MAX && trainAt < SIZE_MAX - 1 && lastTrainPart < readRender && readRender < trainAt) earlyTrainStep = readRender;
+        }
         settings.postFilter = hasPostFilter;
         settings.mode = !hasRenderPath ? RenderMode::Train : hasTrainPart ? RenderMode::OnlineTrain : RenderMode::Render;
         settings.animate = settings.cameraAnimated = bake.track.samples > 0;
@@ -833,24 +883,83 @@ struct Runtime::State
         return t;
     }
 
+    /// Submits what is recorded and waits for it: afterwards the host (and the NPU) can read what the GPU
+    /// wrote. With the setting fewerSubmits the frame calls it only where that is needed; the recorded
+    /// frame has more host steps than that, because Falcor syncs with CUDA there. Left out then:
+    ///   - the inference of a batch that cannot have rows (the RHS batch with the baked table), which
+    ///     waited twice: to read a count that is zero, and for an encode pass of zero rows;
+    ///   - the wait in front of the training step: it needs the training batch's counts, which the wait
+    ///     at "readcounts render" already made readable (countsPending says when not);
+    ///   - the wait after the grid optimizers: the CPU's MLP optimizer needs nothing from the GPU, so the
+    ///     two run at the same time (flushAsync);
+    ///   - the wait at the end of the frame, where the caller asks for it (Runtime::frame's leaveTail).
     void flush()
     {
-        if (cb == VK_NULL_HANDLE) return;
-        // A failed submit says what it was running: a lost device otherwise names nothing.
-        const std::string names = pendingNames;
-        try
+        if (cb != VK_NULL_HANDLE)
         {
-            timings.push_back({pendingNames, dev.submit(cb, keepCb)});
-        }
-        catch (const std::exception& e)
-        {
+            // A failed submit says what it was running: a lost device otherwise names nothing.
+            const std::string names = pendingNames;
+            try
+            {
+                timings.push_back({pendingNames, dev.submit(cb, keepCb)});
+            }
+            catch (const std::exception& e)
+            {
+                cb = VK_NULL_HANDLE;
+                fail(std::string(e.what()) + " while running: " + names);
+            }
             cb = VK_NULL_HANDLE;
-            fail(std::string(e.what()) + " while running: " + names);
+            keepCb = false;
+            pendingNames.clear();
         }
+        settle();
+        countsPending.clear();
+        // A batch that was taken as empty: its counter must say so (the passes that wrote it have run now).
+        for (Batch* b : emptyBatchChecks)
+        {
+            const uint32_t* counts = bake.buffer(b->role + ".counts").as<uint32_t>();
+            if (counts[0] != 0 || counts[1] != 0)
+                fail(format("the %s batch was taken as empty, but its counts are %u diffuse and %u specular rows", b->role.c_str(), counts[0], counts[1]));
+        }
+        emptyBatchChecks.clear();
+    }
+
+    /// Submits what is recorded without waiting for it: for passes whose results only later passes read.
+    /// The queue keeps the order, so what is submitted next runs after it; settle() waits for it.
+    /// Returns the group's serial for waitFor (0: nothing was recorded).
+    uint64_t flushAsync()
+    {
+        if (cb == VK_NULL_HANDLE) return 0;
+        asyncGroups.push_back({pendingNames, dev.submitAsync(cb, keepCb), ++asyncSerial});
         cb = VK_NULL_HANDLE;
         keepCb = false;
         pendingNames.clear();
+        return asyncSerial;
     }
+
+    /// Waits for the groups given to the GPU without a wait. After a submit that was waited for they are
+    /// done already (the queue runs in order), and this only closes them.
+    void settle() { waitFor(UINT64_MAX); }
+
+    /// Waits for one group given to the GPU without a wait (and closes those submitted before it, which
+    /// the queue has run by then); the groups submitted after it go on running. Afterwards the host and
+    /// the NPU can read what that group wrote, and nothing else.
+    void waitFor(uint64_t serial)
+    {
+        size_t done = 0;
+        for (; done < asyncGroups.size() && asyncGroups[done].serial <= serial; done++)
+        {
+            AsyncGroup& g = asyncGroups[done];
+            const auto t0 = std::chrono::steady_clock::now();
+            const double whole = dev.finish(g.pending);
+            timings.push_back({format("%s, submitted without a wait (%.2f ms from its submit), waited", g.names.c_str(), whole), msSince(t0)});
+        }
+        asyncGroups.erase(asyncGroups.begin(), asyncGroups.begin() + (std::ptrdiff_t)done);
+    }
+
+    /// True when the batch cannot have a row for a network: it has no specular rows by its layout, and its
+    /// diffuse rows go to the baked table (a bake made with diffuseGI = baked gives the diffuse network none).
+    bool knownEmpty(const Batch& b) const { return !b.needSpec && (diffuseBaked || !b.needDiff); }
 
     /// The command buffer the frame's next group of passes is recorded into. A group keeps its command
     /// buffer and is recorded into it again next frame (setting keepCommandBuffers, on by default), because
@@ -859,7 +968,9 @@ struct Runtime::State
     /// back, and the next bind takes 28-44 ms of kernel time whenever the driver's page pool - about 70 MB
     /// while the app runs - cannot serve it again. The commands recorded are the same either way.
     /// A group is named after its first pass; every frame records the same groups.
-    VkCommandBuffer record(const std::string& name)
+    /// `key`: the name the group's kept command buffer goes by, where a frame submits several groups
+    /// that start with the same pass (the encode of each NPU tile).
+    VkCommandBuffer record(const std::string& name, const std::string& key = std::string())
     {
         if (!settings.keepCommandBuffers && !groupCbs.empty())
         {
@@ -869,7 +980,8 @@ struct Runtime::State
         }
         if (cb == VK_NULL_HANDLE && settings.keepCommandBuffers)
         {
-            auto it = groupCbs.find(name);
+            const std::string& cbKey = key.empty() ? name : key;
+            auto it = groupCbs.find(cbKey);
             if (it == groupCbs.end())
             {
                 VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -878,7 +990,7 @@ struct Runtime::State
                 ai.commandBufferCount = 1;
                 VkCommandBuffer fresh = VK_NULL_HANDLE;
                 VK_CHECK(vkAllocateCommandBuffers(dev.device, &ai, &fresh));
-                it = groupCbs.emplace(name, fresh).first;
+                it = groupCbs.emplace(cbKey, fresh).first;
             }
             cb = it->second;
             keepCb = true;
@@ -940,6 +1052,7 @@ struct Runtime::State
             it = prefixPaths.find(key);
         }
         VkCommandBuffer c = record("prefix sum (" + role + (spec ? ", spec)" : ", diff)"));
+        countsPending.insert(role);
         const uint32_t index = spec ? 1 : 0;
         it->second.pass.dispatch(c, PrefixPush{count, 0, index}, (count + kPrefixBlock - 1) / kPrefixBlock);
         it->second.pass.dispatch(c, PrefixPush{count, 1, index}, 1);
@@ -1021,25 +1134,61 @@ struct Runtime::State
         if (useTiles)
         {
             TilePath& t = tilePath(b);
-            VkCommandBuffer c = record("grid lookups to tiles (" + b.role + ")");
-            if (specCount) t.encodeSpec.dispatch(c, EncodePush{specCount, 0, inferShift}, specCount);
-            if (diffCount) t.encodeDiff.dispatch(c, EncodePush{diffCount, diffInputBase, inferShift}, diffCount);
-            flush();
-            // The GPU is free until the outputs come back: the table's lookup for the rough pixels goes here.
-            Device::Pending lookup = specCount + diffCount != 0 ? lookupBeside() : Device::Pending{};
-            if (Timeline* tl = recording()) tl->tag = b.role;
-            const auto t0 = std::chrono::steady_clock::now();
             const uint32_t specTiles = (specCount + cfg::kTile - 1) / cfg::kTile, diffTiles = (diffCount + cfg::kTile - 1) / cfg::kTile;
-            if (specCount) backend->infer(true, tiles(t.specX), tiles(t.specY), specTiles);
-            if (diffCount) backend->infer(false, tiles(t.diffX), tiles(t.diffY), diffTiles);
-            timings.push_back({"MLPs (" + b.role + "), " + std::to_string(specTiles) + " + " + std::to_string(diffTiles) + " tiles", msSince(t0)});
-            lookupDone(lookup);
+            VkCommandBuffer c = VK_NULL_HANDLE;
+            if (settings.fewerSubmits && settings.encodePerTile && !options.perPass && specTiles + diffTiles > 1)
+            {
+                // A submit per NPU tile, none waited for here: the NPU takes a tile when its encode is done,
+                // and the GPU encodes the next tile meanwhile. What was recorded before (the passes that
+                // wrote the rows) goes first.
+                flushAsync();
+                std::vector<uint64_t> encoded;
+                for (uint32_t i = 0; i < specTiles + diffTiles; i++)
+                {
+                    const bool spec = i < specTiles;
+                    const uint32_t tile = spec ? i : i - specTiles, count = spec ? specCount : diffCount;
+                    const uint32_t first = tile * cfg::kTile, items = std::min(cfg::kTile, count - first);
+                    c = record("grid lookups to tiles (" + b.role + ")", "grid lookups to tiles (" + b.role + "), tile " + std::to_string(i));
+                    (spec ? t.encodeSpec : t.encodeDiff).dispatch(c, EncodePush{count, spec ? 0 : diffInputBase, inferShift, first}, items);
+                    encoded.push_back(flushAsync());
+                }
+                Device::Pending lookup = lookupBeside();   // behind the encodes, if no training step took it
+                if (Timeline* tl = recording()) tl->tag = b.role;
+                double npuMs = 0.0;
+                for (uint32_t i = 0; i < specTiles + diffTiles; i++)
+                {
+                    const bool spec = i < specTiles;
+                    waitFor(encoded[i]);
+                    const auto t0 = std::chrono::steady_clock::now();
+                    if (spec) backend->infer(true, tiles(t.specX), tiles(t.specY), i, 1, specTiles);
+                    else backend->infer(false, tiles(t.diffX), tiles(t.diffY), i - specTiles, 1, diffTiles);
+                    npuMs += msSince(t0);
+                }
+                timings.push_back({"MLPs (" + b.role + "), " + std::to_string(specTiles) + " + " + std::to_string(diffTiles) + " tiles, each after its encode", npuMs});
+                lookupDone(lookup);
+            }
+            else
+            {
+                c = record("grid lookups to tiles (" + b.role + ")");
+                if (specCount) t.encodeSpec.dispatch(c, EncodePush{specCount, 0, inferShift, 0}, specCount);
+                if (diffCount) t.encodeDiff.dispatch(c, EncodePush{diffCount, diffInputBase, inferShift, 0}, diffCount);
+                flush();
+                // The GPU is free until the outputs come back: the table's lookup for the rough pixels goes here.
+                Device::Pending lookup = specCount + diffCount != 0 ? lookupBeside() : Device::Pending{};
+                if (Timeline* tl = recording()) tl->tag = b.role;
+                const auto t0 = std::chrono::steady_clock::now();
+                if (specCount) backend->infer(true, tiles(t.specX), tiles(t.specY), 0, specTiles, specTiles);
+                if (diffCount) backend->infer(false, tiles(t.diffX), tiles(t.diffY), 0, diffTiles, diffTiles);
+                timings.push_back({"MLPs (" + b.role + "), " + std::to_string(specTiles) + " + " + std::to_string(diffTiles) + " tiles", msSince(t0)});
+                lookupDone(lookup);
+            }
             c = record("outputs to rows (" + b.role + ")");
             if (specCount) t.decodeSpec.dispatch(c, DecodePush{specCount, 0}, specCount);
             if (diffCount) t.decodeDiff.dispatch(c, DecodePush{diffCount, diffOutputBase}, diffCount);
         }
         else
         {
+            flush();   // the host reads the rows
             const auto t0 = std::chrono::steady_clock::now();
             const int64_t hostStart = Timeline::now();
             if (specCount)
@@ -1055,20 +1204,43 @@ struct Runtime::State
     // One training step on a batch whose color buffers hold the targets (NRModel::train).
     void train(Batch& b)
     {
+        // The batch's counts must be the GPU's: a wait, unless one has made them readable already.
+        if (!settings.fewerSubmits || options.perPass || countsPending.count(b.role) != 0) flush();
+        if (!trainPrepare(b)) return;
+        flush();
+        trainRun();
+    }
+
+    /// The frame's training step where the recorded frame has it. With Settings::trainBesideCluster its
+    /// inputs were encoded earlier (after "readcounts render", in a group of their own that was not
+    /// waited for): what is recorded since then, the cluster passes, goes to the GPU now, with the
+    /// table's lookup, and runs while the NPU computes the gradients.
+    void trainStep(Batch& b)
+    {
+        if (!trainEarly)
+        {
+            train(b);
+            return;
+        }
+        trainEarly = false;
+        if (trainJobs.empty()) return;
+        lookupNow();
+        flushAsync();
+        waitFor(trainInputsSerial);   // the tiles the NPU reads; the cluster passes go on
+        trainRun();
+    }
+
+    /// The first part of a training step: reads the batch's counts (the caller has made them readable) and
+    /// records the pass that encodes the inputs and targets into the NPU's tiles. False: the batch is empty.
+    bool trainPrepare(Batch& b)
+    {
         readCounts(b);
         TrainPath& t = trainPath(b);
         const uint32_t trainTile = options.trainTile;
-        const float learningRate = schedule.learningRate, emaDecay = schedule.emaDecay;
-        struct Job
-        {
-            bool spec;
-            uint32_t size, tiles, rows;   // samples, tiles of the training graph, samples the loss is normalised by
-            float weight;                 // of every sample in the target tiles (sampleWeight)
-            TrainNet* net;
-            Mlp* mlp;
-            uint32_t inputBase, targetBase;
-        };
-        std::vector<Job> jobs;
+        typedef TrainJob Job;
+        std::vector<Job>& jobs = trainJobs;
+        jobs.clear();
+        trainJobsBatch = &b;
         // Falcor (Model/TrainingBatch.h) pads the batch to 256 rows for the MLP, but the padding has
         // no weight and the loss is divided by the samples of the batch. Here the slots of the last
         // tile beyond the batch have weight zero.
@@ -1078,16 +1250,27 @@ struct Runtime::State
         if (b.needDiff && b.diffSize > 0)
             jobs.push_back({false, b.diffSize, (b.diffSize + trainTile - 1) / trainTile, b.diffSize, sampleWeight(b.diffSize, trainTile), &t.diff,
                             &diffNet, b.diffInputOffset(b.specSize) * cfg::kDiffInputDim, b.diffOutputOffset(b.specSize)});
-        if (jobs.empty()) return;
-        const bool dump = !options.dumpTrainDir.empty() && trainSteps == 0;
-
+        if (jobs.empty()) return false;
         VkCommandBuffer c = record("training inputs and targets (" + b.role + ")");
         for (const Job& j : jobs)
         {
-            j.net->encode.dispatch(c, EncodePush{j.size, j.inputBase, trainShift}, j.size);
+            j.net->encode.dispatch(c, EncodePush{j.size, j.inputBase, trainShift, 0}, j.size);
             j.net->targets.dispatch(c, TargetPush{j.size, j.targetBase, trainShift, j.tiles * trainTile, j.weight}, j.tiles * trainTile);
         }
-        flush();
+        return true;
+    }
+
+    /// The rest of the training step, once the GPU has written the tiles trainPrepare recorded: the NPU's
+    /// gradients, the grids' gradients and optimizers on the GPU, the MLPs' optimizer on the CPU.
+    void trainRun()
+    {
+        Batch& b = *trainJobsBatch;
+        typedef TrainJob Job;
+        const std::vector<Job>& jobs = trainJobs;
+        const uint32_t trainTile = options.trainTile;
+        const float learningRate = schedule.learningRate, emaDecay = schedule.emaDecay;
+        const bool dump = !options.dumpTrainDir.empty() && trainSteps == 0;
+        VkCommandBuffer c = VK_NULL_HANDLE;
 
         if (options.lossInterval != 0 && frame % options.lossInterval == 0)
         {
@@ -1163,7 +1346,9 @@ struct Runtime::State
         };
         optimize(primGrid, "primary grid");
         if (anySpec) optimize(clsGrid, "cluster grid");
-        flush();
+        // The MLPs' optimizer below is CPU work on what the NPU returned: the GPU does the grids meanwhile.
+        if (settings.fewerSubmits && !options.perPass) flushAsync();
+        else flush();
 
         t0 = std::chrono::steady_clock::now();
         const int64_t adamStart = Timeline::now();
@@ -1351,10 +1536,12 @@ struct Runtime::State
             // An empty render window still owes the online optimizer its update.
             if (count != 0 || pendingTrain)
             {
-                flush();   // the host and the networks read what the passes wrote
+                // The host and the networks read what the passes wrote: train() and inferRows() wait where
+                // they hand over (with fewerSubmits not here as well, where nothing is read yet).
+                if (!settings.fewerSubmits) flush();
                 if (pendingTrain)
                 {
-                    if (training) train(batches.at(trainBatch));
+                    if (training) trainStep(batches.at(trainBatch));
                     pendingTrain = false;
                 }
                 if (count != 0) inferRows(b, w.specCount, w.diffCount);
@@ -1366,8 +1553,9 @@ struct Runtime::State
         return end;
     }
 
-    void runFrame(double seconds)
+    void runFrame(double seconds, bool leaveTail)
     {
+        settle();   // what the frame before left on the GPU (leaveTail), if the caller did not wait for it
         timings.clear();
         updateScene(seconds);
         // What the camera was in the last frame is this frame's "previous" camera, whichever way
@@ -1461,6 +1649,7 @@ struct Runtime::State
             {
                 // On the GPU, in order with the calls around it: nothing has to wait for the host.
                 VkCommandBuffer c = record("clear counts (" + step.host[1] + ")");
+                countsPending.insert(step.host[1]);
                 vkCmdFillBuffer(c, bake.buffer(step.host[1] + ".counts").buffer, 0, 2 * sizeof(uint32_t), 0);
                 VkMemoryBarrier barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
                 barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -1490,18 +1679,35 @@ struct Runtime::State
             }
             else if (what == "infer")
             {
-                flush();   // the host reads the counts
-                infer(batches.at(step.host[1]));
+                Batch& b = batches.at(step.host[1]);
+                if (settings.fewerSubmits && !options.perPass && knownEmpty(b))
+                {
+                    // No row can be there: nothing to read back, nothing to encode, nothing to wait for.
+                    b.diffSize = b.specSize = 0;
+                    emptyBatchChecks.push_back(&b);
+                }
+                else
+                {
+                    flush();   // the host reads the counts
+                    infer(b);
+                }
             }
             else if (what == "train")
             {
-                flush();
-                if (training) train(batches.at(step.host[1]));
+                if (training) trainStep(batches.at(step.host[1]));   // waits for the counts itself
+                else if (!settings.fewerSubmits) flush();
             }
             else if (what == "readcounts")
             {
                 flush();   // the passes that follow are dispatched for this frame's count
                 readCounts(batches.at(step.host[1]));
+                // The training batch is complete and its counts are readable now: its inputs can be encoded
+                // here, ahead of the cluster passes, which then run beside the NPU (trainStep).
+                if (index == earlyTrainStep && trainPart && training && settings.fewerSubmits && settings.trainBesideCluster && !options.perPass)
+                {
+                    trainEarly = true;
+                    trainInputsSerial = trainPrepare(batches.at(earlyTrainBatch)) ? flushAsync() : 0;
+                }
             }
             else if (what == "saveprev")
             {
@@ -1533,13 +1739,23 @@ struct Runtime::State
                 fail("unknown host step " + what);
             }
         }
+        if (trainEarly) trainStep(*trainJobsBatch);   // prepared, and the recorded frame never came to its training step
         lookupNow();
-        flush();
+        // The last passes write what only the next frame and the caller's display pass read, both on the GPU.
+        if (leaveTail && settings.fewerSubmits && !options.perPass && emptyBatchChecks.empty()) flushAsync();
+        else flush();
         lastCamera = bake.cameraHistory();
         haveLastCamera = true;
         lastFrameMs = 0.0;
         for (const auto& [name, ms] : timings) lastFrameMs += ms;
         frame++;
+    }
+
+    void finishFrame()
+    {
+        const size_t before = timings.size();
+        settle();
+        for (size_t i = before; i < timings.size(); i++) lastFrameMs += timings[i].second;
     }
 };
 
@@ -1550,7 +1766,8 @@ Runtime::Runtime(Device& dev, const std::string& bakeDir, const std::string& mod
 
 Runtime::~Runtime() = default;
 
-void Runtime::frame(double seconds) { s->runFrame(seconds); }
+void Runtime::frame(double seconds, bool leaveTail) { s->runFrame(seconds, leaveTail); }
+void Runtime::finishFrame() { s->finishFrame(); }
 uint32_t Runtime::framesDone() const { return s->frame; }
 uint32_t Runtime::width() const { return s->bake.width; }
 uint32_t Runtime::height() const { return s->bake.height; }
@@ -1664,6 +1881,9 @@ const Named kNamed[] = {
     NCR_SETTING("timeScale", s.timeScale, float),
     NCR_SWITCH("parallelLookup", s.parallelLookup),
     NCR_SWITCH("keepCommandBuffers", s.keepCommandBuffers),
+    NCR_SWITCH("fewerSubmits", s.fewerSubmits),
+    NCR_SWITCH("trainBesideCluster", s.trainBesideCluster),
+    NCR_SWITCH("encodePerTile", s.encodePerTile),
     NCR_SWITCH("trainSchedule", t.enabled),
     NCR_SETTING("trainLrHot", t.lrHot, float),
     NCR_SETTING("trainLrCold", t.lrCold, float),

@@ -530,18 +530,22 @@ struct Device
         VkCommandBuffer cb = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
         std::chrono::steady_clock::time_point start;
+        bool keep = false;   // the caller owns the command buffer: finish() does not free it
         explicit operator bool() const { return cb != VK_NULL_HANDLE; }
     };
 
-    /// Submits without waiting. The caller must finish() it before it submits anything that depends on
-    /// it, and before the frame ends.
-    Pending submitAsync(VkCommandBuffer cb) const
+    /// Submits without waiting. The queue runs its submits in order, so a later submit may depend on
+    /// this one; the caller must finish() it before the host reads what it wrote, before the command
+    /// buffer is recorded again, and before the frame ends.
+    /// `keep`: the caller owns the command buffer and records into it again (Runtime: keepCommandBuffers).
+    Pending submitAsync(VkCommandBuffer cb, bool keep = false) const
     {
         Timeline* timeline = recording();
         if (timeline) timeline->cbClose(cb);
         VK_CHECK(vkEndCommandBuffer(cb));
         Pending p;
         p.cb = cb;
+        p.keep = keep;
         VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         VK_CHECK(vkCreateFence(device, &fi, nullptr, &p.fence));
         VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -563,7 +567,8 @@ struct Device
         if (timeline) timeline->cbDone(p.cb, waitStart, Timeline::now());
         const double ms = msSince(p.start);
         vkDestroyFence(device, p.fence, nullptr);
-        if (cbReuse) spareCbs.push_back(p.cb);
+        if (p.keep) {}
+        else if (cbReuse) spareCbs.push_back(p.cb);
         else vkFreeCommandBuffers(device, pool, 1, &p.cb);
         p = {};
         return ms;

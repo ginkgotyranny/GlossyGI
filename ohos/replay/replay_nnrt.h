@@ -61,14 +61,14 @@ public:
 
     const char* name() const override { return "NPU (NNRt, HIAI_F)"; }
 
-    void infer(bool specular, const TileMemory& x, const TileMemory& y, uint32_t tiles) override
+    void infer(bool specular, const TileMemory& x, const TileMemory& y, uint32_t first, uint32_t tiles, uint32_t allTiles) override
     {
         Model& m = mNets[specular ? 1 : 0].inference;
         const size_t xBytes = (size_t)(specular ? cfg::kSpecInputDim : cfg::kDiffInputDim) * cfg::kTile * 2;
         const size_t yBytes = (size_t)cfg::kOutputChannels * cfg::kTile * 2;
         std::vector<NN_Tensor*> inputs = m.inputs, outputs = m.outputs;
         const char* net = specular ? "SpecNet" : "DiffNet";
-        for (uint32_t t = 0; t < tiles; t++)
+        for (uint32_t t = first; t < first + tiles; t++)
         {
             const int64_t h0 = Timeline::now();
             auto start = std::chrono::steady_clock::now();
@@ -87,7 +87,7 @@ public:
             runs++;
             if (Timeline* tl = recording())
             {
-                const std::string name = format("%s inference (%s), tile %u of %u", net, tl->tag.c_str(), t + 1, tiles);
+                const std::string name = format("%s inference (%s), tile %u of %u", net, tl->tag.c_str(), t + 1, allTiles);
                 tl->host(Timeline::kCpu, "npu-io", name + ": tensors", h0, h1);
                 tl->host(Timeline::kNpu, "npu-infer", name, h1, h2);
                 tl->host(Timeline::kCpu, "wait-npu", name, h1, h2);

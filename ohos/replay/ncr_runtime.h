@@ -91,6 +91,22 @@ struct Settings
     /// the 64 MB of ConeTraceScreen again costs 28-44 ms of kernel time in about half the frames (see
     /// Runtime::State::record). Off: a fresh command buffer for every group, as before.
     bool keepCommandBuffers = true;
+    /// The frame waits for the GPU only where the host or the NPU reads what the GPU wrote. A submit that
+    /// is waited for costs the phone about 1.4 ms beyond the GPU's own time, and the recorded frame has
+    /// more of them than the data needs, because it follows the places where Falcor syncs with CUDA
+    /// (Runtime::State::flush has the list of what is left out). The commands, and their order on the
+    /// GPU, are the same. Off: a wait at every recorded host step, as before.
+    bool fewerSubmits = true;
+    /// With fewerSubmits: the training step's inputs are encoded right after the render counts are read,
+    /// before the cluster passes instead of after them, and the cluster passes (and the table's lookup)
+    /// are handed to the GPU when the NPU starts on the gradients: the GPU does them while the NPU
+    /// trains. The two do not share data (the training step reads the LHS batch and the grids' training
+    /// copies). Off: the cluster passes first, then the training inputs, and the GPU idle beside the NPU.
+    bool trainBesideCluster = true;
+    /// With fewerSubmits: the render batch's grid lookups are submitted one NPU tile at a time, and the NPU
+    /// takes a tile as soon as it is encoded, while the GPU encodes the next. Off: all tiles are
+    /// encoded, then all are inferred.
+    bool encodePerTile = true;
 };
 
 /// Falcor's online training schedule (NeuralRadiosity::updateTrainSchedule): a heat between 0 and 1
@@ -150,7 +166,13 @@ public:
     /// One frame: the recorded program once more, as the frame after the previous one. `seconds` is
     /// the time since the previous frame: an animated scene's animation advances by it (times
     /// Settings::timeScale, while Settings::animate is on).
-    void frame(double seconds = 0.0);
+    /// `leaveTail` (with Settings::fewerSubmits): the frame's last passes are handed to the GPU and not
+    /// waited for, so the caller can go on (acquire the swapchain image, record its own pass) while they
+    /// run. Whatever the caller submits to the same queue afterwards runs after them. The caller must
+    /// call finishFrame() before it reads any of the frame's results on the host.
+    void frame(double seconds = 0.0, bool leaveTail = false);
+    /// Waits for what frame() left on the GPU (leaveTail). The next frame() does it too.
+    void finishFrame();
 
     uint32_t framesDone() const;
     uint32_t width() const;

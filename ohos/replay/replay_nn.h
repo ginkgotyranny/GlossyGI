@@ -367,9 +367,10 @@ class NetworkBackend
 public:
     virtual ~NetworkBackend() = default;
     virtual const char* name() const = 0;
-    /// Inference: x holds `tiles` tiles of kTile samples with C channels (32 for DiffNet, 64 for
-    /// SpecNet), y receives `tiles` tiles of kOutputChannels channels.
-    virtual void infer(bool specular, const TileMemory& x, const TileMemory& y, uint32_t tiles) = 0;
+    /// Inference: x holds tiles of kTile samples with C channels (32 for DiffNet, 64 for SpecNet), y
+    /// receives tiles of kOutputChannels channels. Runs `tiles` of them from tile `first` on;
+    /// `allTiles` is how many the batch has (for the timeline's names).
+    virtual void infer(bool specular, const TileMemory& x, const TileMemory& y, uint32_t first, uint32_t tiles, uint32_t allTiles) = 0;
     /// The gradients of one training step (ncr_npu_graphs.Training), for `tiles` tiles of `tile`
     /// samples: x as for inference, target with kOutputChannels channels (radiance in 0-3, the
     /// sample weight in the last). `weightGradient` receives the sum over the tiles of dL/dw and
@@ -651,10 +652,12 @@ class CpuTileBackend : public NetworkBackend
 public:
     explicit CpuTileBackend(const CpuNetworks& networks) : mNetworks(networks) {}
     const char* name() const override { return "CPU (float32), tiles"; }
-    void infer(bool specular, const TileMemory& x, const TileMemory& y, uint32_t tiles) override
+    void infer(bool specular, const TileMemory& x, const TileMemory& y, uint32_t first, uint32_t tiles, uint32_t allTiles) override
     {
+        (void)allTiles;
         const int64_t start = Timeline::now();
-        mNetworks.inferTiles(specular, x.data, y.data, tiles);
+        const size_t channels = specular ? cfg::kSpecInputDim : cfg::kDiffInputDim;
+        mNetworks.inferTiles(specular, x.data + (size_t)first * channels * cfg::kTile, y.data + (size_t)first * cfg::kOutputChannels * cfg::kTile, tiles);
         if (Timeline* t = recording())
             t->host(Timeline::kCpu, "cpu", format("%s inference on the CPU, %u tiles", specular ? "SpecNet" : "DiffNet", tiles), start, Timeline::now());
     }

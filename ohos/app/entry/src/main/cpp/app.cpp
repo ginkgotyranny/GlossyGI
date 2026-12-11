@@ -886,9 +886,12 @@ void runScene(App& app, const SceneEntry& scene)
         }
         if (Timeline* t = recording()) t->host(Timeline::kCpu, "app", "panel input, camera", inputStart, Timeline::now());
 
-        runtime.frame(seconds);
+        // The frame's last passes are not waited for (Settings::fewerSubmits): the display pass, submitted
+        // to the same queue, runs after them, and present() waits for that.
+        runtime.frame(seconds, true);
         const auto t0 = std::chrono::steady_clock::now();
         if (!app.presenter->present(*display)) app.presenter.reset();   // made anew in the next iteration
+        runtime.finishFrame();
         const double presentMs = msSince(t0);
         if (runtime.settings().mode == RenderMode::Idle) std::this_thread::sleep_for(std::chrono::milliseconds(30));
         const int64_t panelStart = Timeline::now();
