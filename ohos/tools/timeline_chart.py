@@ -7,11 +7,18 @@ the app's --timeline=<first>:<count>, pulled back by deploy.sh --pull-out).
 
 The first file is the run the page is about; further files add a row each to the comparison at the top.
 --meta names a JSON file with what the data cannot say:
-    "runs":   {"<file name>": {"label": "...", "role": "now" | "again" | "pinned"}}
+    "runs":   {"<file name>": {"label": "...", "role": "now" | "again" | "before" | "beforeAgain" | "pinned"}}
+              now = the run of the page, again = a repeat of it, before / beforeAgain = the flow before the
+              change recorded in the same session (the page's text compares now with before), pinned = now
+              with the GPU's and the memory's frequency pinned
     "prior":  [<summary.json>, ...]   runs saved earlier with --save-summary (their timeline.json is gone or
-              not wanted); each file holds a list of summaries, which may carry "label" and "role": "before"
-    "what", "change", "governor", "governorAdvice", "conclusion", "cmpNote": sentences, "method": [bullets]
+              not wanted); each file holds a list of summaries with a "label"; they are rows under
+              "priorTitle" in the order given, and no text is computed from them
+    "what", "change", "governor", "governorAdvice", "conclusion", "cmpNote", "priorTitle", "gpuNote",
+    "overlapNote", "waitNote", "cullFixed" (the culling reads a copy of the camera matrix: what that gave): sentences,
+    "method": [bullets]
 --save-summary writes the runs' figures without the per-frame data, for a later page's "prior".
+The page before this layout of the comparison (2026-12-10 morning) and its tools: ohos/_build/timeline_chart.
 The analysis is timeline_analysis.py; the page draws itself from the data embedded in it.
 """
 import json
@@ -41,7 +48,7 @@ CB_TITLES = [
 ]
 # CPU work that gets its own step in the flowchart (record times of these passes, the named host work).
 CPU_STEP_RECORDS = {"ConeTraceScreen": "录制簇复用 pass：驱动卡顿",
-                    "GBufferRaster": "录制 G-buffer：视锥剔除",
+                    "GBufferRaster": "录制 G-buffer 的绘制命令",
                     "ClusterSpatialReuse": "录制窗口 2：驱动卡顿"}
 CPU_STEP_NAMES = {"MLP optimizer: Adam + EMA, weights to the NPU": "MLP Adam + EMA（CPU）",
                   "vkAcquireNextImageKHR": "取交换链图像",
@@ -51,6 +58,13 @@ CPU_STEP_NAMES = {"MLP optimizer: Adam + EMA, weights to the NPU": "MLP Adam + E
 
 def cb_title(names):
     joined = " | ".join(names)
+    # Groups that the runtime's setting fewerSubmits hands to the GPU in one submit.
+    if "SampleRHS" in names and "ConeTrace" in names:
+        return "G-buffer、RHS 路径、LHS 批"
+    if "ConeTraceScreen" in names and any(n.startswith("training inputs") for n in names):
+        return "簇复用、训练输入与目标"
+    if "ConeTraceScreen" in names and any(n.startswith("DiffuseLookup") for n in names):
+        return "簇复用、粗糙像素查表"
     for key, title in CB_TITLES:
         if key == "ConeTrace":
             if any(n == "ConeTrace" for n in names):
@@ -102,6 +116,14 @@ def frame_steps(f, record_keys):
         elif e["kind"] in ("cpu", "present") and e["name"] in CPU_STEP_NAMES:
             items.append({"lane": "cpu", "a": e["a"], "b": e["b"], "title": CPU_STEP_NAMES[e["name"]], "key": "cpu:" + e["name"]})
     items.sort(key=lambda i: i["a"])
+    # Several items of one kind in a frame (the encode and the inference of each NPU tile) are numbered.
+    seen, total = {}, {}
+    for it in items:
+        total[it["key"]] = total.get(it["key"], 0) + 1
+    for it in items:
+        if total[it["key"]] > 1:
+            seen[it["key"]] = seen.get(it["key"], 0) + 1
+            it["title"] += f"（{seen[it['key']]} / {total[it['key']]}）"
     steps = []
     for it in items:
         last = steps[-1] if steps else None
@@ -165,18 +187,28 @@ def build(path):
         out = [o for o in out if not (o["lane"] == "cpu" and o["ms"] < 0.3)]
         if out:
             steps.append(out)
-    # The wait the CPU spends after each GPU step: launch + wake-up latency of a synchronous submit.
+    # The waits of a frame: the times the host sat in a fence wait for the GPU (a group that had finished
+    # before the host asked takes no time and is no wait). What a wait costs beyond the GPU's work is its
+    # length less the time the GPU was busy in it: launch and wake-up latency.
     raw = d["frames"]
-    period = d["timestampPeriod"]
-    lat, calls = [], []
-    for fr in raw:
-        for c in fr["cbs"]:
-            if c["async"] or not c["ticks"]:
-                continue
-            gpu = (c["ticks"][-1] - c["ticks"][0]) * period
-            lat.append(((c["done"] - c["submit"][0]) - gpu) / 1e6)
-            calls.append((c["submit"][1] - c["submit"][0]) / 1e6)
-    syncs = st.median([sum(1 for c in fr["cbs"] if not c["async"]) for fr in raw])
+    lat, calls, waits, submits = [], [], [], []
+    for fr, f in zip(raw, frames):
+        gpu = [[e["a"], e["b"]] for e in f["events"] if e["lane"] == "gpu"]
+        # Fence waits that follow each other at once are one wait (the host closes the groups in submit order).
+        ws = []
+        for e in sorted((e for e in f["events"] if e["lane"] == "cpu" and e["kind"] == "wait-gpu"), key=lambda e: e["a"]):
+            if ws and e["a"] - ws[-1][1] < 0.1:
+                ws[-1][1] = e["b"]
+            else:
+                ws.append([e["a"], e["b"]])
+        ws = [w for w in ws if w[1] - w[0] >= 0.1]
+        waits.append(len(ws))
+        lat += [(b - a) - ta.intersect_length([[a, b]], gpu) for a, b in ws]
+        cbs = [c for c in fr["cbs"] if c["ticks"]]
+        submits.append(len(cbs))
+        calls += [(c["submit"][1] - c["submit"][0]) / 1e6 for c in cbs]
+    syncs = st.median(waits)
+    unwaited = st.median(submits) - syncs
 
     # Frames to draw: the median one, the fastest, the slowest, and the median one of those without a stall.
     by_wall = sorted(range(n), key=lambda i: metrics[i]["wall"])
@@ -195,6 +227,13 @@ def build(path):
                           "npuOnly": round(m["npu"] - m["gpu_npu"], 2), "cpuRec": round(rec_only, 2), "cpuOther": round(m["cpu_only"] - rec_only, 2),
                           "idle": round(m["idle"], 2)})
 
+    # The table's lookup goes by one name, in a command buffer of its own or in the cluster passes' (the
+    # runtime's trainBesideCluster): the page compares it across recordings.
+    lookup = "DiffuseLookup (beside the networks)"
+    for m in metrics:
+        for key in ("passes", "pass_counts"):
+            if "DiffuseLookup" in m[key]:
+                m[key][lookup] = m[key].get(lookup, 0) + m[key].pop("DiffuseLookup")
     passes = {k: st.mean(m["passes"].get(k, 0.0) for m in metrics) for k in set().union(*[m["passes"] for m in metrics])}
     counts = {k: st.median([m["pass_counts"].get(k, 0) for m in metrics]) for k in passes}
     phase_of = {}
@@ -229,7 +268,7 @@ def build(path):
                   "whenPresent": round(st.mean([m["record"]["ConeTraceScreen"] for m in metrics if m["record"].get("ConeTraceScreen", 0.0) > 5.0] or [0.0]), 2),
                   "max": round(max(m["record"].get("ConeTraceScreen", 0.0) for m in metrics), 2)},
         "record": {k: round(v, 3) for k, v in sorted(rec_mean.items(), key=lambda kv: -kv[1])},
-        "sync": {"perFrame": syncs, "latency": round(st.mean(lat), 3), "call": round(st.mean(calls), 3)},
+        "sync": {"perFrame": syncs, "latency": round(st.mean(lat), 3), "call": round(st.mean(calls), 3), "unwaited": unwaited},
         "passes": sorted([[k, round(v, 3), counts[k], phase_of.get(k, "")] for k, v in passes.items()], key=lambda r: -r[1]),
         "npu": sorted([[k, round(v, 3), round(st.mean(npu_runs[k]), 3), round(len(npu_runs[k]) / n, 2)] for k, v in npu_items.items()], key=lambda r: -r[1]),
         "cpuKinds": {k: round(v, 3) for k, v in cpu_kinds.items()},
