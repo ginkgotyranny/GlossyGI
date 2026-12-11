@@ -10,11 +10,21 @@
 # The bake must have been packed (python ohos/tools/bake_pack.py <bake dir>). For --networks npu the
 # models must exist: python ohos/npu/export_models.py --only inf_256x256 --only _train_ --om
 # Results: ohos/_build/replay/device_out (the same files the PC replayer writes) and device.log.
+# HDC overrides the path of hdc, HDC_TARGET the device to use (its connect key, as "hdc list targets"
+# prints it). With more than one phone connected a target is required: hdc would otherwise pick one.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$HERE/.."
 SDK="${OHOS_NATIVE_SDK:-/c/Program Files/Huawei/DevEco Studio/sdk/default/openharmony/native}"
 HDC="${HDC:-/c/Program Files/Huawei/DevEco Studio/sdk/default/openharmony/toolchains/hdc.exe}"
+# Every hdc command goes to one device: with more than one phone connected hdc would pick one itself,
+# so HDC_TARGET=<connect key> (as "hdc list targets" prints it) is required then.
+hdc() { "$HDC" ${HDC_TARGET:+-t $HDC_TARGET} "$@"; }
+if [ -z "${HDC_TARGET:-}" ] && [ "$("$HDC" list targets 2>/dev/null | grep -c "[^[:space:]]")" -gt 1 ]; then
+  echo "more than one device is connected; set HDC_TARGET to the one to use:" >&2
+  "$HDC" list targets >&2
+  exit 2
+fi
 MODELS="${NCR_NPU_MODELS:-$ROOT/_build/npu_models}"
 BAKE="$(cd "$1" && pwd)"
 MODEL="$2"
@@ -57,13 +67,13 @@ print(f"bundle: {len(files)} bake files plus the replayer, {os.path.getsize(out)
 EOF
 
 export MSYS_NO_PATHCONV=1
-"$HDC" shell "rm -rf $DEVICE_DIR && mkdir -p $DEVICE_DIR/out" > /dev/null
-(cd "$OUT" && "$HDC" file send bundle.tar "$DEVICE_DIR/bundle.tar" > /dev/null)
-"$HDC" shell "cd $DEVICE_DIR && tar -xf bundle.tar && rm bundle.tar && chmod 755 ncr_replay && NCR_REPLAY_CAPS=${NCR_REPLAY_CAPS:-0} NCR_BENCH_REPEAT=${NCR_BENCH_REPEAT:-1} NCR_REPLAY_NO_CULL=${NCR_REPLAY_NO_CULL:-0} ./ncr_replay bake $DEVICE_MODEL out --models models $* 2>&1" | tr -d '\r' | tee "$OUT/device.log"
+hdc shell "rm -rf $DEVICE_DIR && mkdir -p $DEVICE_DIR/out" > /dev/null
+(cd "$OUT" && hdc file send bundle.tar "$DEVICE_DIR/bundle.tar" > /dev/null)
+hdc shell "cd $DEVICE_DIR && tar -xf bundle.tar && rm bundle.tar && chmod 755 ncr_replay && NCR_REPLAY_CAPS=${NCR_REPLAY_CAPS:-0} NCR_BENCH_REPEAT=${NCR_BENCH_REPEAT:-1} NCR_REPLAY_NO_CULL=${NCR_REPLAY_NO_CULL:-0} ./ncr_replay bake $DEVICE_MODEL out --models models $* 2>&1" | tr -d '\r' | tee "$OUT/device.log"
 
 # The results, as one file.
-"$HDC" shell "cd $DEVICE_DIR && tar -cf out.tar out" > /dev/null
+hdc shell "cd $DEVICE_DIR && tar -cf out.tar out" > /dev/null
 rm -rf "$OUT/device_out" "$OUT/out.tar"
-(cd "$OUT" && "$HDC" file recv "$DEVICE_DIR/out.tar" out.tar > /dev/null && tar -xf out.tar && mv out device_out && rm out.tar)
-"$HDC" shell "rm -rf $DEVICE_DIR/out.tar $DEVICE_DIR/out" > /dev/null
+(cd "$OUT" && hdc file recv "$DEVICE_DIR/out.tar" out.tar > /dev/null && tar -xf out.tar && mv out device_out && rm out.tar)
+hdc shell "rm -rf $DEVICE_DIR/out.tar $DEVICE_DIR/out" > /dev/null
 echo "results: $OUT/device_out"

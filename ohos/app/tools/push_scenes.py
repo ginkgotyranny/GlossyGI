@@ -12,7 +12,8 @@ running app sees new scenes after "Rescan Scenes" in its panel.
 The scenes are not in the HAP: a bake is 60 to 400 MB (up to 600 MB with a diffuse GI table) and
 there are twenty-five of them. Only the files
 the runtime reads are sent (ohos/tools/bake_files.py), as one tar per scene over hdc.
-HDC overrides the path of hdc. Standard library only.
+HDC overrides the path of hdc, HDC_TARGET the device to use (its connect key, as "hdc list targets"
+prints it); with more than one phone connected a target is required. Standard library only.
 """
 import argparse
 import hashlib
@@ -31,8 +32,21 @@ from bake_files import runtime_files  # noqa: E402
 HDC = os.environ.get("HDC", r"C:\Program Files\Huawei\DevEco Studio\sdk\default\openharmony\toolchains\hdc.exe")
 
 
+def target():
+    """The device every command goes to. With more than one phone connected hdc would pick one itself,
+    so a target is required then: HDC_TARGET=<connect key>, as "hdc list targets" prints it."""
+    key = os.environ.get("HDC_TARGET", "").strip()
+    if key:
+        return ["-t", key]
+    listed = subprocess.run([HDC, "list", "targets"], capture_output=True, text=True)
+    devices = [d for d in (listed.stdout + listed.stderr).replace("\r", "").split("\n") if d.strip() and "Empty" not in d]
+    if len(devices) > 1:
+        sys.exit("more than one device is connected; set HDC_TARGET to the one to use:\n  " + "\n  ".join(devices))
+    return []
+
+
 def hdc(*args, check=True):
-    result = subprocess.run([HDC, *args], capture_output=True, text=True)
+    result = subprocess.run([HDC, *target(), *args], capture_output=True, text=True)
     text = (result.stdout + result.stderr).replace("\r", "")
     if check and (result.returncode != 0 or "[Fail]" in text):
         sys.exit(f"hdc {' '.join(args)} failed:\n{text}")
@@ -65,11 +79,15 @@ def main():
         print(hdc("shell", f"cd {target} 2>/dev/null && du -sh */* 2>/dev/null || echo 'no scenes on the phone'").strip())
         return
 
-    # The packed bakes: <scenes>/<scene>/<variant>/replay.txt.
+    # The packed bakes: <scenes>/<scene>/<variant>/replay.txt. Any variant folder counts, as the app
+    # also takes whatever it finds (static, anim, static-dgi, anim-dgi, and one baked for a test).
     bakes = []
     for scene in sorted(os.listdir(args.scenes)) if os.path.isdir(args.scenes) else []:
-        for variant in ("static", "anim", "static-dgi", "anim-dgi"):
-            if os.path.exists(os.path.join(args.scenes, scene, variant, "replay.txt")):
+        scene_dir = os.path.join(args.scenes, scene)
+        if not os.path.isdir(scene_dir):
+            continue
+        for variant in sorted(os.listdir(scene_dir)):
+            if os.path.exists(os.path.join(scene_dir, variant, "replay.txt")):
                 bakes.append((scene, variant))
     if args.names:
         wanted = [(n.split("/")[0], n.split("/")[1] if "/" in n else None) for n in args.names]

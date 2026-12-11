@@ -1067,6 +1067,13 @@ bakes died in Falcor with an access violation and ran at the second try (living-
 kitchen's), as a bake after another has done before ("The G-buffer by rasterization"); six more
 bakes of living-room, two of them right after kitchen's, ran.
 
+**Two phones.** The Mate 90 Pro Max (Maleoon 955, connect key `7ZK0126710000465`) and the Mate 80 Pro
+(Kirin 9030 Pro, Maleoon 935, `5SM0125821000053`) are both used, and they do not measure alike (the 955's
+NPU charges per sample where the 935's charges per run: "The size of a training tile"). With both
+connected, `hdc` picks one itself, so `deploy.sh`, `push_scenes.py`, `ui.py` and `run_device.sh` take
+**`HDC_TARGET=<connect key>`** and refuse to run without it when more than one device is listed. Say
+which phone a measurement was made on.
+
 **Measuring on the phone, as done here.** The shell over `hdc` is root. `/sys/class/devfreq/gpufreq`
 (235-933 MHz) and `ddrfreq` follow the load, so a pass measured in a light frame is slower than in a
 heavy one; `echo 933000000 > /sys/class/devfreq/gpufreq/min_freq` and `echo 4253000000 >

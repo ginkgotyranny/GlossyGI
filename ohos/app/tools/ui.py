@@ -27,8 +27,21 @@ HDC = os.environ.get("HDC", r"C:\Program Files\Huawei\DevEco Studio\sdk\default\
 BUNDLE = "com.example.ncrgi"
 
 
+def target():
+    """The device every command goes to. With more than one phone connected hdc would pick one itself,
+    so a target is required then: HDC_TARGET=<connect key>, as "hdc list targets" prints it."""
+    key = os.environ.get("HDC_TARGET", "").strip()
+    if key:
+        return ["-t", key]
+    listed = subprocess.run([HDC, "list", "targets"], capture_output=True, text=True)
+    devices = [d for d in (listed.stdout + listed.stderr).replace("\r", "").split("\n") if d.strip() and "Empty" not in d]
+    if len(devices) > 1:
+        sys.exit("more than one device is connected; set HDC_TARGET to the one to use:\n  " + "\n  ".join(devices))
+    return []
+
+
 def hdc(*args):
-    result = subprocess.run([HDC, *args], capture_output=True, text=True, env=dict(os.environ, MSYS_NO_PATHCONV="1"))
+    result = subprocess.run([HDC, *target(), *args], capture_output=True, text=True, env=dict(os.environ, MSYS_NO_PATHCONV="1"))
     return (result.stdout + result.stderr).replace("\r", "")
 
 
