@@ -43,7 +43,12 @@ struct RuntimeOptions
     std::string networks = "tiles";
     std::string shaderDir = "shaders";   // the runtime's own SPIR-V (ohos/replay/shaders)
     std::string modelDir = "models";     // the NPU models (ohos/npu/export_models.py)
-    uint32_t trainTile = 4096;           // samples per tile of the training graph
+    /// Samples per tile of the training graph. 8192 puts the whole batch in one tile: an execution of
+    /// the graph is about 95% fixed cost (on the Maleoon 935 a tile of 8192 takes 10.0 ms against 9.55 ms
+    /// for one of 4096), and the gradients do not depend on the tile size, because train() scales the
+    /// weight gradient and the grid scatter by trainTile / (samples * sampleWeight). The NPU needs
+    /// ncr_<net>_train_<N>_fp16.om for the size chosen.
+    uint32_t trainTile = 8192;
     float learningRate = 0.0f;           // > 0: fixed, instead of the training schedule
     float emaDecay = 0.0f;               // > 0: fixed, instead of the training schedule
     bool noTrain = false;                // skip the recorded training step

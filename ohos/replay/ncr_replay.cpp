@@ -36,7 +36,8 @@
 //                     (--list-settings prints the names and the baked values)
 //   --set-at F name=value   the same, set before frame F (counted from 0) instead of at the start, e.g.
 //                     --set-at 20 animate=0 stops an animated scene where Falcor's clock stopped
-//   --train-tile N    samples per tile of the training graph (default 4096; the NPU needs
+//   --train-tile N    samples per tile of the training graph (default 8192, the whole batch in one
+//                     tile; the NPU needs
 //                     ncr_<net>_train_<N>_fp16.om)
 //   --lr X, --ema X   fixed learning rate and EMA decay instead of the training schedule
 //   --no-train        skip recorded training steps

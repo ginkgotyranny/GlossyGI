@@ -979,7 +979,7 @@ void renderLoop(const std::string& filesDir, NativeResourceManager* resources, c
     app.options.networks = app.arg("networks", "npu");
     app.options.shaderDir = app.assets + "/shaders";
     app.options.modelDir = app.assets + "/models";
-    app.options.trainTile = (uint32_t)std::stoul(app.arg("train-tile", "4096"));
+    app.options.trainTile = (uint32_t)std::stoul(app.arg("train-tile", "8192"));
     app.options.noTrain = app.args.count("no-train") != 0;
     app.options.copyTiles = app.args.count("copy-tiles") != 0;
     app.options.cpuPrefixSum = app.args.count("cpu-prefix-sum") != 0;

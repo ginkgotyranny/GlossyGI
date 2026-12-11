@@ -9,7 +9,9 @@
                    HAP: there are fourteen of them, 60 to 400 MB each.
   shaders/         the runtime's own SPIR-V (ohos/replay/compile_shaders.py)
   models/          the NPU graphs: inference (256x256) and training (--train-tile samples, default
-                   4096) of both networks (ohos/npu/export_models.py --om)
+                   8192) of both networks (ohos/npu/export_models.py --om). Several tile sizes, as
+                   "4096,8192", put all of them in, so that one HAP can run the app's --train-tile=N
+                   with any of them.
   manifest.txt     "<sha1>\\t<path>" per file; the app extracts the assets again when it changes
 
 Files are only copied when their content changed, and files that are no longer wanted are removed, so
@@ -44,7 +46,7 @@ def main():
     parser.add_argument("--scenes", default=os.path.join(OHOS, "_build", "scenes"))
     parser.add_argument("--scene", action="append", help="bundle this bake, <scene>/<variant> (repeatable)")
     parser.add_argument("--models", default=os.path.join(OHOS, "_build", "npu_models"))
-    parser.add_argument("--train-tile", type=int, default=4096)
+    parser.add_argument("--train-tile", default="8192", help="samples per training tile; several as \"4096,8192\"")
     args = parser.parse_args()
 
     # Source path for every asset path.
@@ -62,8 +64,9 @@ def main():
     subprocess.run([sys.executable, os.path.join(OHOS, "replay", "compile_shaders.py"), shader_dir], check=True)
     for f in sorted(os.listdir(shader_dir)):
         wanted[f"shaders/{f}"] = os.path.join(shader_dir, f)
+    tiles = [t.strip() for t in str(args.train_tile).split(",") if t.strip()]
     for net in ("diff", "spec"):
-        for graph in ("inf_256x256", f"train_{args.train_tile}"):
+        for graph in ["inf_256x256"] + [f"train_{t}" for t in tiles]:
             model = os.path.join(args.models, f"ncr_{net}_{graph}_fp16.om")
             if not os.path.exists(model):
                 sys.exit(f"missing {model}: python ohos/npu/export_models.py --only inf_256x256 --only _train_ --om")

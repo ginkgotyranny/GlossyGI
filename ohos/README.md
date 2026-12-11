@@ -1107,7 +1107,7 @@ settings and its state after the frame. With
 
 | Step | Where | What |
 |---|---|---|
-| Inputs and targets | GPU: `EncodeInputs` with the training grids, `EncodeTargets` | tiles of the training graph's size (4,096 samples by default); the target tile carries a weight per slot, 0 beyond the batch (and a power of two above 1 for a batch smaller than half a tile, so that its gradients stay within fp16's range; the rescale to the batch divides it out) |
+| Inputs and targets | GPU: `EncodeInputs` with the training grids, `EncodeTargets` | tiles of the training graph's size (8,192 samples by default, see "The size of a training tile" below); the target tile carries a weight per slot, 0 beyond the batch (and a power of two above 1 for a batch smaller than half a tile, so that its gradients stay within fp16's range; the rescale to the batch divides it out) |
 | Gradients of the MLP | NPU: `ncr_<net>_train_<N>_fp16.om`, one run per tile | dL/dw, summed over the tiles on the CPU, and dL/d(input) per sample |
 | Gradients of the grids | GPU: `ScatterGradients` | the encoding channels of dL/d(input) added to the grid entries the lookup read, in 2^-24 fixed point (integer atomics) |
 | Grid optimizers | GPU: `GridOptimizer`, once per grid | Adam on the float32 masters where the gradient is not zero, per-entry step counts; EMA over all entries; fp16 copies rounded to nearest even |
@@ -1187,6 +1187,60 @@ A frame of online training on the phone at these sizes, steady state over 60 fra
 
 That is about 200 ms on the GPU, 107 ms on the NPU and up to 10 ms on the CPU, with the sample counts
 of the desktop defaults.
+
+#### The size of a training tile (2026-12-10)
+
+`--train-tile N` (`Options::trainTile`, the app's `--train-tile=N`) is how many samples one run of the
+training graph takes: the batch is cut into `ceil(samples / N)` tiles and the NPU runs the graph once per
+tile. **The default is 8,192 since 2026-12-10** (it was 4,096), which puts a whole pool-sampled batch in
+one tile. On the Mate 80 Pro a run of the graph costs nearly the same whatever its size, so halving the
+number of runs almost halves the training time:
+
+| bathroom, 640x360, in the app | tiles | NPU: MLP gradients | a frame |
+|---|---|---|---|
+| `static-dgi` (only SpecNet trains, 8,192 samples), tile 4,096 | 2 | 19.1 / 19.2 ms | 134.0 / 135.7 ms |
+| the same, tile 8,192 | 1 | 10.0 ms | **126.0 / 126.3 / 127.8 ms** |
+| the same, tile 16,384 | 1 (half empty) | 17.7 ms | 135.9 ms |
+| `static` (both networks, 32,768 samples), tile 4,096 | 4 + 8 | 107.6 ms | 308.1 ms |
+| the same, tile 8,192 | 2 + 4 | 51.9 - 53.3 ms | **254.3 / 255.5 / 256.5 ms** |
+| the same, tile 16,384 | 1 + 2 | 47.4 / 48.1 ms | 242.2 / 243.7 ms |
+
+The setting was the only difference, the orders were A B B A (`static-dgi`) and A B A (the network
+variant), and the phone cooled in between (see "Measuring on the phone"). **A frame falls over the first
+hundred frames of a run** (the cluster history fills and the ray budget's cap ends), so compare runs at
+the same frame number, not at the end of the run: the figures above are the app's 30-frame average at
+frame 210 (`static-dgi`) and at frame 90 (the network variant), from `--log-every=30`.
+
+A run of the graph costs 9.55 ms for 4,096 samples, 10.0 ms for 8,192 and 17.7 ms for 16,384: nearly flat
+to 8,192, and then a step. So the fewest runs is not always the fastest, and the best tile depends on the
+batch: 8,192 for the pool-sampled batch of 8,192 samples (one full run), 16,384 for the network variant's
+32,768 (one run for the 14,422 specular rows instead of two, two for the 29,000 diffuse rows instead of
+four). The default is one value for both, 8,192, which is 8 ms a frame better than 4,096 in the baked mode
+and 53 ms in the network mode; picking the tile from the batch size at run time would add the network
+mode's remaining 12 ms (open, not implemented - it needs the HAP to carry both graphs, 42 KB). In the
+network mode that 12 ms is more than the 4 ms the gradient block itself saves; where the rest comes from
+is not established (fewer submits and fences around the NPU runs is the obvious candidate).
+The probe table above measured the SpecNet graph alone on the Maleoon 955 at 5.1 / 7.7 / 11.6 / 20.6 ms
+for 2,048 / 4,096 / 8,192 / 16,384 samples, i.e. a real cost per sample and no flat part: expect a
+smaller gain there, and measure instead of assuming that a bigger tile is cheap on another phone.
+
+**The result does not depend on the tile size**, by construction: every tile normalises its loss by its
+own size, and `train()` brings the sum back to the batch with `trainTile / (samples * sampleWeight)` -
+once for the MLP weight gradient on the CPU, and once in the scale it hands `ScatterGradients`, so the
+grid gradients get the same product (the input gradients in a `--dump-train` dump are therefore halved
+when the tile is doubled; that is the compensation, not a bug). Checked with `--dump-train` on the PC
+(bathroom `static-dgi`, one step from the bake's model, tile 4,096 against 8,192): the samples and their
+targets are identical to the bit after de-tiling, the gradients of both grids differ by at most 2.8e-45
+(a denormal, i.e. not at all), the SpecNet weight gradient by 3.0e-4 relative (fp16 accumulation order),
+and the checkpoint after the step in 3,674 of 10.6 M floats (0.035%, relative rms 1.4e-4). The image
+after the frame is 62.2 dB from the 4,096 run, while two runs of one tile size are 63.3 dB apart (the ray
+budget's atomics), so the difference is below that noise; two runs of one tile size give bit-identical
+gradients and checkpoints.
+
+The NPU needs `ncr_<net>_train_<N>_fp16.om` for the size chosen: `ohos/npu/export_models.py --only
+_train_` exports 2,048 / 4,096 / 8,192 / 16,384, `ohos/app/tools/sync_assets.py --train-tile` puts the
+one it is given into the HAP (several as `4096,8192`, so that one HAP can run the app's `--train-tile=N`
+with any of them), and `run_device.sh` pushes all four to the phone.
 
 #### Sample counts
 
