@@ -1743,7 +1743,10 @@ public:
             for (const Geometry& g : geometry) sceneTriangles += (g.indexCount ? g.indexCount : g.vertexCount) / 3;
         }
         static const bool cull = !(std::getenv("NCR_REPLAY_NO_CULL") && std::atoi(std::getenv("NCR_REPLAY_NO_CULL")) != 0);
-        const float* viewProjection = viewProj();
+        // A copy: viewProj() points into the scene block's mapped memory, which is slow to read on the phone
+        // (uncached), and the test below reads the matrix eight times for every geometry.
+        float viewProjection[16];
+        std::memcpy(viewProjection, viewProj(), sizeof(viewProjection));
         drawnGeometries = 0;
         drawnTriangles = 0;
         int boundIndexType = -1;
