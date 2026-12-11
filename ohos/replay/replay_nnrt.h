@@ -67,20 +67,32 @@ public:
         const size_t xBytes = (size_t)(specular ? cfg::kSpecInputDim : cfg::kDiffInputDim) * cfg::kTile * 2;
         const size_t yBytes = (size_t)cfg::kOutputChannels * cfg::kTile * 2;
         std::vector<NN_Tensor*> inputs = m.inputs, outputs = m.outputs;
+        const char* net = specular ? "SpecNet" : "DiffNet";
         for (uint32_t t = 0; t < tiles; t++)
         {
+            const int64_t h0 = Timeline::now();
             auto start = std::chrono::steady_clock::now();
             if (x.fd >= 0) inputs[0] = shared(m, true, 0, x, t * xBytes);
             else std::memcpy(OH_NNTensor_GetDataBuffer(inputs[0]), reinterpret_cast<const char*>(x.data) + t * xBytes, xBytes);
             if (y.fd >= 0) outputs[0] = shared(m, false, 0, y, t * yBytes);
             copyMs += msSince(start);
+            const int64_t h1 = Timeline::now();
             start = std::chrono::steady_clock::now();
             run(m, inputs, outputs);
             runMs += msSince(start);
+            const int64_t h2 = Timeline::now();
             start = std::chrono::steady_clock::now();
             if (y.fd < 0) std::memcpy(reinterpret_cast<char*>(y.data) + t * yBytes, OH_NNTensor_GetDataBuffer(outputs[0]), yBytes);
             copyMs += msSince(start);
             runs++;
+            if (Timeline* tl = recording())
+            {
+                const std::string name = format("%s inference (%s), tile %u of %u", net, tl->tag.c_str(), t + 1, tiles);
+                tl->host(Timeline::kCpu, "npu-io", name + ": tensors", h0, h1);
+                tl->host(Timeline::kNpu, "npu-infer", name, h1, h2);
+                tl->host(Timeline::kCpu, "wait-npu", name, h1, h2);
+                if (y.fd < 0) tl->host(Timeline::kCpu, "npu-io", name + ": output copy", h2, Timeline::now());
+            }
         }
     }
 
@@ -99,8 +111,10 @@ public:
         const size_t layers = net.mlp->layerSizes().size();
         const size_t xBytes = (size_t)net.mlp->inputDim * tile * 2, targetBytes = (size_t)cfg::kOutputChannels * tile * 2;
         std::vector<NN_Tensor*> inputs = m.inputs, outputs = m.outputs;
+        const char* netName = specular ? "SpecNet" : "DiffNet";
         for (uint32_t t = 0; t < tiles; t++)
         {
+            const int64_t h0 = Timeline::now();
             auto start = std::chrono::steady_clock::now();
             if (x.fd >= 0) inputs[layers] = shared(m, true, layers, x, t * xBytes);
             else std::memcpy(OH_NNTensor_GetDataBuffer(inputs[layers]), reinterpret_cast<const char*>(x.data) + t * xBytes, xBytes);
@@ -108,9 +122,18 @@ public:
             else std::memcpy(OH_NNTensor_GetDataBuffer(inputs[layers + 1]), reinterpret_cast<const char*>(target.data) + t * targetBytes, targetBytes);
             if (inputGradient.fd >= 0) outputs[layers] = shared(m, false, layers, inputGradient, t * xBytes);
             trainCopyMs += msSince(start);
+            const int64_t h1 = Timeline::now();
             start = std::chrono::steady_clock::now();
             run(m, inputs, outputs);
             trainRunMs += msSince(start);
+            const int64_t h2 = Timeline::now();
+            if (Timeline* tl = recording())
+            {
+                const std::string name = format("%s training (%s), tile %u of %u", netName, tl->tag.c_str(), t + 1, tiles);
+                tl->host(Timeline::kCpu, "npu-io", name + ": tensors", h0, h1);
+                tl->host(Timeline::kNpu, "npu-train", name, h1, h2);
+                tl->host(Timeline::kCpu, "wait-npu", name, h1, h2);
+            }
             start = std::chrono::steady_clock::now();
             size_t offset = 0;
             for (size_t layer = 0; layer < layers; layer++)
@@ -125,6 +148,8 @@ public:
                 std::memcpy(reinterpret_cast<char*>(inputGradient.data) + t * xBytes, OH_NNTensor_GetDataBuffer(outputs[layers]), xBytes);
             trainCopyMs += msSince(start);
             trainRuns++;
+            if (Timeline* tl = recording())
+                tl->host(Timeline::kCpu, "npu-io", format("%s training, tile %u of %u: weight gradients to float32", netName, t + 1, tiles), h2, Timeline::now());
         }
     }
 

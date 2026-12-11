@@ -1446,6 +1446,64 @@ reproduced by `ohos/probes/gpu`.
 A 16-bit index load at a byte offset that is not a multiple of four, as Falcor does for every odd
 triangle, was suspected first and is fine (test `load16`): it is the two formats in one shader.
 
+### The driver's stall when ConeTraceScreen's pipeline is bound (2026-12-10)
+
+The frame timeline recorded on 2026-12-08 showed the render thread stopping for 25-33 ms a frame on
+average inside one call, `vkCmdBindPipeline` for ConeTraceScreen, while the GPU and the NPU had nothing
+to do. It happened in 35-42 of 60 frames and reached 98 ms. What it is, and what took it away:
+
+**It is memory.** `binddiag` (`NCR_BIND_DIAG=1`, `Bake::bindDiagnosed`) showed wall time equal to system
+CPU time, no page faults and no voluntary context switches: the thread is inside a syscall, not waiting.
+`hiperf record -e hw-cpu-cycles --kernel-callchain` on the phone named the path:
+`Bake::dispatch` -> `vkCmdBindPipeline` -> `libmaleoon_v300.so` -> `ioctl` -> `devhost_fops_ioctl` ->
+`hvgr_ioctl_mem` -> `hvgr_mem_allocate` -> `hvgr_mem_alloc_pages`, and under it the kernel's page
+allocator (`__alloc_pages`, `get_page_from_freelist`), the zeroing (`vzalloc`), the cache maintenance
+(`dcache_clean_poc`) and the GPU page tables (`smmu_*`, `hvgr_mmu_entry_invalid`).
+
+**How much.** The driver counts pages in `/sys/kernel/debug/hvgr0/mem/pages` (root; `alloc`, `free`,
+`sync`, `clear`, `shrink`, and the pools' size). Read before and after every bind: a slow bind of
+ConeTraceScreen takes 15,000-31,000 pages (60-120 MB) from the kernel at about 1.8 µs a page, a fast one
+takes none, and no other pass takes more than 50. The driver's context pool rises and falls by exactly
+16,384 pages (64 MB) around it: that is what this shader needs. Its page pool holds about 70 MB while the
+app runs (`dev pool` in the same file; `pool_cfg` reports 18,190 pages when the phone is idle and the
+driver sets it itself - writing a larger value changes nothing while the app runs). So one allocation
+nearly fills the pool: the pool can serve one bind and the next one has to go to the kernel, which is why
+the stall appeared in about half the frames.
+
+**Why this shader.** ConeTraceScreen is 1.23 MB of SPIR-V, four times the next-biggest pass, compiled by
+Slang into a single `main` of 304,000 words with 3,265 local variables; the driver needs 8.8 s to create
+the pipeline (SampleRHS 0.74 s). A shader that spills that much needs a large per-thread scratch, and
+64 MB is what the driver reserves for it. `VK_KHR_pipeline_executable_properties` is not on this device,
+so the driver's own figure cannot be read.
+
+**The fix: a group of passes keeps its command buffer** (`Runtime::State::record`, setting
+`keepCommandBuffers`, on by default; `--set keepCommandBuffers=0` or the app's `--set=keepCommandBuffers:0`
+for the old behaviour). The runtime used to allocate a command buffer per group of passes and free it at
+the submit, which gives the driver back the 64 MB; now each group (named after its first pass) keeps its
+own and is recorded into it again next frame. The recorded commands are the same, and every submit waits
+for its fence before the buffer is recorded again. Measured on the Mate 80 Pro, bathroom `static-dgi`,
+640x360:
+
+| | bind of ConeTraceScreen | record (CPU) | a frame |
+|---|---|---|---|
+| a fresh command buffer every frame | 25-26 of 60 binds slow, 14-16 ms a frame | 31.7 ms | 167.4 / 172.7 ms |
+| the group keeps its command buffer | 1 of 60 (the first), 0.5 ms a frame | 6.6 ms | 153.8 / 155.8 ms |
+
+The two frame times per row are the app, run twice in each order so that the phone's warming does not
+decide the result; the GPU's own time is unchanged (89.8 / 90.3 against 91.4 / 92.9 ms). In the replayer,
+with the setting turned on and off every 20 frames inside one run (`--set-at`), the steady state is
+116.1 ms a frame against 124.3 ms. The results do not change: one frame of the bake written with and
+without it differs exactly as two runs with it differ (the ray budget's atomics; 2,077 against 3,278 of
+921,600 bytes of the picture, largest difference 12 against 15).
+
+What did not help, each tried and measured: reusing command buffers from a shared spare list
+(`NCR_CB_REUSE`, the buffer a group gets is not the one it had); a command buffer that keeps the pipeline
+bound and is never submitted (`NCR_KEEPALIVE`: every command buffer needs its own 64 MB); binding the
+pipeline at the top of the frame in a worker thread with a command pool of its own, or in the group's own
+command buffer before the group runs (binding another pipeline in between releases the memory again);
+raising `pool_cfg` while the phone is idle. The 64 MB would also go away if the shader were smaller or
+split, which is a change to the Falcor pass and is not done.
+
 ## Stages
 
 1. Device probes (done).

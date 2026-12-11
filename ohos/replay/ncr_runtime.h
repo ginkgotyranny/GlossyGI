@@ -81,6 +81,11 @@ struct Settings
     /// rough pixels (the call DiffuseLookup) is handed to the GPU while the networks run on the NPU,
     /// instead of where the bake recorded it, after the G-buffer. Off: in the recorded place.
     bool parallelLookup = true;
+    /// Each group of passes keeps its command buffer and is recorded into it again next frame. Freeing one
+    /// gives the driver back the memory it allocated for the shaders bound in it, and on the phone getting
+    /// the 64 MB of ConeTraceScreen again costs 28-44 ms of kernel time in about half the frames (see
+    /// Runtime::State::record). Off: a fresh command buffer for every group, as before.
+    bool keepCommandBuffers = true;
 };
 
 /// Falcor's online training schedule (NeuralRadiosity::updateTrainSchedule): a heat between 0 and 1

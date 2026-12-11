@@ -653,12 +653,18 @@ public:
     const char* name() const override { return "CPU (float32), tiles"; }
     void infer(bool specular, const TileMemory& x, const TileMemory& y, uint32_t tiles) override
     {
+        const int64_t start = Timeline::now();
         mNetworks.inferTiles(specular, x.data, y.data, tiles);
+        if (Timeline* t = recording())
+            t->host(Timeline::kCpu, "cpu", format("%s inference on the CPU, %u tiles", specular ? "SpecNet" : "DiffNet", tiles), start, Timeline::now());
     }
     void train(bool specular, uint32_t tile, uint32_t tiles, const TileMemory& x, const TileMemory& target, float* weightGradient,
                const TileMemory& inputGradient) override
     {
+        const int64_t start = Timeline::now();
         mNetworks.trainTiles(specular, tile, tiles, x.data, target.data, weightGradient, inputGradient.data);
+        if (Timeline* t = recording())
+            t->host(Timeline::kCpu, "cpu", format("%s gradients on the CPU, %u tiles", specular ? "SpecNet" : "DiffNet", tiles), start, Timeline::now());
     }
 
 private:

@@ -16,6 +16,8 @@
 #endif
 #include <vulkan/vulkan.h>
 
+#include "replay_timeline.h"
+
 #include <algorithm>
 #include <array>
 #include <cfloat>
@@ -138,6 +140,10 @@ struct Device
     uint32_t maxGroupCount[3] = {65535, 65535, 65535};   // maxComputeWorkGroupCount
     bool rayPipeline = false;
     bool sharedMemory = false;   // VK_OHOS_external_memory: buffers shared with the NPU
+    // DIAG (temporary, NCR_BIND_DIAG=1): pipeline statistics, command buffer reuse (NCR_CB_REUSE=1).
+    bool pipelineStats = false;
+    bool cbReuse = false;
+    mutable std::vector<VkCommandBuffer> spareCbs;
 
     PFN_vkGetAccelerationStructureBuildSizesKHR getBuildSizes = nullptr;
     PFN_vkCreateAccelerationStructureKHR createAS = nullptr;
@@ -205,6 +211,16 @@ struct Device
                 sharedMemory = has(VK_OHOS_EXTERNAL_MEMORY_EXTENSION_NAME);
                 if (sharedMemory) enabled.push_back(VK_OHOS_EXTERNAL_MEMORY_EXTENSION_NAME);
 #endif
+                if (const char* d = std::getenv("NCR_BIND_DIAG"); d && *d == '1')
+                {
+                    std::printf("diag: %u device extensions:", n);
+                    for (const auto& x : extensions) std::printf(" %s", x.extensionName);
+                    std::printf("\n");
+                    pipelineStats = has(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+                    if (pipelineStats) enabled.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+                    std::printf("diag: VK_KHR_pipeline_executable_properties %s\n", pipelineStats ? "yes" : "no");
+                }
+                if (const char* r = std::getenv("NCR_CB_REUSE"); r && *r == '1') cbReuse = true;
                 break;
             }
         }
@@ -224,7 +240,14 @@ struct Device
         VkPhysicalDeviceVulkan12Features v12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &accel};
         VkPhysicalDeviceVulkan11Features v11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &v12};
         VkPhysicalDeviceFeatures2 features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &v11};
+        VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR executableInfo = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
+        if (pipelineStats)
+        {
+            executableInfo.pNext = features.pNext;
+            features.pNext = &executableInfo;
+        }
         vkGetPhysicalDeviceFeatures2(physical, &features);
+        if (pipelineStats) std::printf("diag: pipelineExecutableInfo feature %u\n", executableInfo.pipelineExecutableInfo);
         // What a rasterized G-buffer needs of the device (NCR_REPLAY_CAPS=1 prints it).
         if (const char* caps = std::getenv("NCR_REPLAY_CAPS"); caps && *caps == '1')
         {
@@ -410,22 +433,71 @@ struct Device
         return vkGetBufferDeviceAddress(device, &info);
     }
 
-    VkCommandBuffer begin() const
+    /// DIAG (temporary): what the driver reports about a pipeline created with CAPTURE_STATISTICS.
+    void printPipelineStats(VkPipeline pipeline, const std::string& label) const
+    {
+        auto getProps = (PFN_vkGetPipelineExecutablePropertiesKHR)vkGetDeviceProcAddr(device, "vkGetPipelineExecutablePropertiesKHR");
+        auto getStats = (PFN_vkGetPipelineExecutableStatisticsKHR)vkGetDeviceProcAddr(device, "vkGetPipelineExecutableStatisticsKHR");
+        if (!getProps || !getStats) return;
+        VkPipelineInfoKHR pi = {VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR};
+        pi.pipeline = pipeline;
+        uint32_t n = 0;
+        getProps(device, &pi, &n, nullptr);
+        std::vector<VkPipelineExecutablePropertiesKHR> props(n, {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR});
+        getProps(device, &pi, &n, props.data());
+        for (uint32_t e = 0; e < n; e++)
+        {
+            VkPipelineExecutableInfoKHR ei = {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR};
+            ei.pipeline = pipeline;
+            ei.executableIndex = e;
+            uint32_t m = 0;
+            getStats(device, &ei, &m, nullptr);
+            std::vector<VkPipelineExecutableStatisticKHR> stats(m, {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR});
+            getStats(device, &ei, &m, stats.data());
+            std::printf("pipestats %s [%s, subgroup %u]:", label.c_str(), props[e].name, props[e].subgroupSize);
+            for (const auto& s : stats)
+            {
+                switch (s.format)
+                {
+                case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR: std::printf(" %s=%u;", s.name, s.value.b32); break;
+                case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR: std::printf(" %s=%lld;", s.name, (long long)s.value.i64); break;
+                case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR: std::printf(" %s=%llu;", s.name, (unsigned long long)s.value.u64); break;
+                default: std::printf(" %s=%g;", s.name, s.value.f64); break;
+                }
+            }
+            std::printf("\n");
+        }
+    }
+
+    /// `label`: what the command buffer does, for the timeline (replay_timeline.h) when nothing names its parts.
+    VkCommandBuffer begin(const char* label = nullptr) const
     {
         VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         ai.commandPool = pool;
         ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         ai.commandBufferCount = 1;
         VkCommandBuffer cb;
-        VK_CHECK(vkAllocateCommandBuffers(device, &ai, &cb));
+        if (cbReuse && !spareCbs.empty())
+        {
+            cb = spareCbs.back();
+            spareCbs.pop_back();
+        }
+        else
+            VK_CHECK(vkAllocateCommandBuffers(device, &ai, &cb));
         VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        static const VkCommandBufferUsageFlags usage = std::getenv("NCR_CB_FLAGS") ? (VkCommandBufferUsageFlags)std::atoi(std::getenv("NCR_CB_FLAGS")) : 0;   // DIAG
+        bi.flags = usage;
         VK_CHECK(vkBeginCommandBuffer(cb, &bi));
+        if (Timeline* t = recording()) t->cbBegin(cb, label);
         return cb;
     }
 
     /// Submits, waits for completion and frees the command buffer. Returns the wall time.
-    double submit(VkCommandBuffer cb) const
+    /// `keep`: the caller owns the command buffer and records into it again (Runtime: keepCommandBuffers).
+    double submit(VkCommandBuffer cb, bool keep = false) const
     {
+        Timeline* timeline = recording();
+        if (timeline) timeline->cbClose(cb);
         VK_CHECK(vkEndCommandBuffer(cb));
         VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         VkFence fence;
@@ -434,11 +506,21 @@ struct Device
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cb;
         const auto start = std::chrono::steady_clock::now();
+        const int64_t t0 = timeline ? Timeline::now() : 0;
         VK_CHECK(vkQueueSubmit(queue, 1, &si, fence));
+        const int64_t t1 = timeline ? Timeline::now() : 0;
         VK_CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, 120ull * 1000 * 1000 * 1000));
+        if (timeline)
+        {
+            const int64_t t2 = Timeline::now();
+            timeline->cbSubmitted(cb, t0, t1, false);
+            timeline->cbDone(cb, t1, t2);
+        }
         const double ms = msSince(start);
         vkDestroyFence(device, fence, nullptr);
-        vkFreeCommandBuffers(device, pool, 1, &cb);
+        if (keep) return ms;
+        if (cbReuse) spareCbs.push_back(cb);
+        else vkFreeCommandBuffers(device, pool, 1, &cb);
         return ms;
     }
 
@@ -455,6 +537,8 @@ struct Device
     /// it, and before the frame ends.
     Pending submitAsync(VkCommandBuffer cb) const
     {
+        Timeline* timeline = recording();
+        if (timeline) timeline->cbClose(cb);
         VK_CHECK(vkEndCommandBuffer(cb));
         Pending p;
         p.cb = cb;
@@ -464,17 +548,23 @@ struct Device
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cb;
         p.start = std::chrono::steady_clock::now();
+        const int64_t t0 = timeline ? Timeline::now() : 0;
         VK_CHECK(vkQueueSubmit(queue, 1, &si, p.fence));
+        if (timeline) timeline->cbSubmitted(cb, t0, Timeline::now(), true);
         return p;
     }
 
     /// Waits for a submitAsync and frees it. Returns the wall time since the submit.
     double finish(Pending& p) const
     {
+        Timeline* timeline = recording();
+        const int64_t waitStart = timeline ? Timeline::now() : 0;
         VK_CHECK(vkWaitForFences(device, 1, &p.fence, VK_TRUE, 120ull * 1000 * 1000 * 1000));
+        if (timeline) timeline->cbDone(p.cb, waitStart, Timeline::now());
         const double ms = msSince(p.start);
         vkDestroyFence(device, p.fence, nullptr);
-        vkFreeCommandBuffers(device, pool, 1, &p.cb);
+        if (cbReuse) spareCbs.push_back(p.cb);
+        else vkFreeCommandBuffers(device, pool, 1, &p.cb);
         p = {};
         return ms;
     }

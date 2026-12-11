@@ -51,6 +51,9 @@
 //                     --frames also each one's average over the frames after the first. Each submit adds
 //                     1.2-1.5 ms on the phone: with the environment variable NCR_BENCH_REPEAT=K the G-buffer's
 //                     passes are recorded K times, and (time with K - time with 1) / (K - 1) is a pass's own time
+//   --timeline <file> what the CPU, the GPU (a timestamp after every pass) and the NPU do in each frame
+//                     after the first, as JSON for ohos/tools/timeline_chart.py; --timeline-frames F:N records
+//                     the frames F .. F + N - 1 instead (counted from 0)
 //
 // The same source builds for Windows (build_pc.bat) and for OpenHarmony (run_device.sh).
 #include "ncr_runtime.h"
@@ -85,11 +88,22 @@ int run(int argc, char** argv)
     std::vector<std::pair<std::string, double>> settings;
     std::vector<std::pair<uint32_t, std::pair<std::string, double>>> settingsAt;   // frame, setting
     std::vector<float> cameraValues;
+    std::string timelinePath;
+    int timelineFirst = -1, timelineCount = -1;
     for (int i = 4; i < argc; i++)
     {
         const std::string arg = argv[i];
         const bool hasValue = i + 1 < argc;
         if (arg == "--per-pass") options.perPass = true;
+        else if (arg == "--timeline" && hasValue) timelinePath = argv[++i];
+        else if (arg == "--timeline-frames" && hasValue)
+        {
+            const std::string spec = argv[++i];
+            const size_t colon = spec.find(':');
+            if (colon == std::string::npos) fail("--timeline-frames takes first:count");
+            timelineFirst = std::stoi(spec.substr(0, colon));
+            timelineCount = std::stoi(spec.substr(colon + 1));
+        }
         else if (arg == "--list-settings") listSettings = true;
         else if (arg == "--dt" && hasValue) dt = std::stod(argv[++i]);
         else if (arg == "--frame-count" && hasValue) options.frameCount = std::stoll(argv[++i]);
@@ -134,6 +148,17 @@ int run(int argc, char** argv)
     Device dev;
     dev.create();
     std::printf("device: %s\n", dev.name);
+    Timeline timeline;
+    if (!timelinePath.empty())
+    {
+        if (timelineFirst < 0) timelineFirst = frames > 1 ? 1 : 0;
+        if (timelineCount < 0) timelineCount = (int)frames - timelineFirst;
+        timeline.attach(dev.physical, dev.device, dev.queueFamily);
+        timeline.plan((uint32_t)timelineFirst, (uint32_t)std::max(timelineCount, 1), timelinePath);
+        timeline.info("bake", bakeDir);
+        timeline.info("networks", options.networks);
+        gTimeline = &timeline;
+    }
     Runtime runtime(dev, bakeDir, model, options);
     Display display(dev, options.shaderDir, runtime.outputImage(), false);
     for (const auto& [name, value] : settings)
@@ -163,7 +188,9 @@ int run(int argc, char** argv)
     {
         for (const auto& [at, setting] : settingsAt)
             if (at == frame && !runtime.set(setting.first, setting.second)) fail("no setting named " + setting.first + " (--list-settings)");
+        if (gTimeline) gTimeline->beginFrame();
         runtime.frame(frame == 0 ? 0.0 : dt);
+        if (gTimeline) gTimeline->endFrame();
         frameMs.push_back(runtime.lastFrameMs());
         events |= runtime.lastEvents();
         if (options.perPass && frame > 0)
@@ -222,6 +249,9 @@ int run(int argc, char** argv)
         writeFile(outDir + "/schedule.txt", text.data(), text.size());
     }
     vkDeviceWaitIdle(dev.device);
+    if (gTimeline && !gTimeline->written()) std::printf("timeline: fewer frames ran than it was to record, nothing written\n");
+    gTimeline = nullptr;
+    timeline.detach();
     return 0;
 }
 }  // namespace

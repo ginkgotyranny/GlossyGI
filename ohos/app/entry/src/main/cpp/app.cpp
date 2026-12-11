@@ -423,12 +423,16 @@ public:
     bool present(const Display& display)
     {
         uint32_t index = 0;
+        const int64_t acquireStart = Timeline::now();
         VkResult result = vkAcquireNextImageKHR(mDev.device, mSwapchain, UINT64_MAX, mAcquired, VK_NULL_HANDLE, &index);
+        if (Timeline* t = recording()) t->host(Timeline::kCpu, "present", "vkAcquireNextImageKHR", acquireStart, Timeline::now());
         if (result == VK_ERROR_OUT_OF_DATE_KHR) return false;
         if (result != VK_SUBOPTIMAL_KHR) VK_CHECK(result);
 
         VkCommandBuffer cb = mDev.begin();
+        if (Timeline* t = recording()) t->cbSegment(cb, "Display: tone mapping to 8 bits");
         display.record(cb);
+        if (Timeline* t = recording()) t->cbSegment(cb, "copy to the swapchain image");
         VkImageMemoryBarrier barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barrier.image = mImages[index];
@@ -447,6 +451,7 @@ public:
         barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         barrier.dstAccessMask = 0;
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+        if (Timeline* t = recording()) t->cbClose(cb);
         VK_CHECK(vkEndCommandBuffer(cb));
 
         const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -458,8 +463,15 @@ public:
         submit.pCommandBuffers = &cb;
         submit.signalSemaphoreCount = 1;
         submit.pSignalSemaphores = &mPresentable[index];
+        const int64_t submitStart = Timeline::now();
         VK_CHECK(vkQueueSubmit(mDev.queue, 1, &submit, mFence));
+        const int64_t submitEnd = Timeline::now();
         VK_CHECK(vkWaitForFences(mDev.device, 1, &mFence, VK_TRUE, UINT64_MAX));
+        if (Timeline* t = recording())
+        {
+            t->cbSubmitted(cb, submitStart, submitEnd, false);
+            t->cbDone(cb, submitEnd, Timeline::now());
+        }
         VK_CHECK(vkResetFences(mDev.device, 1, &mFence));
         vkFreeCommandBuffers(mDev.device, mDev.pool, 1, &cb);
 
@@ -469,7 +481,9 @@ public:
         info.swapchainCount = 1;
         info.pSwapchains = &mSwapchain;
         info.pImageIndices = &index;
+        const int64_t presentStart = Timeline::now();
         result = vkQueuePresentKHR(mDev.queue, &info);
+        if (Timeline* t = recording()) t->host(Timeline::kCpu, "present", "vkQueuePresentKHR", presentStart, Timeline::now());
         if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR) return false;
         VK_CHECK(result);
         return true;
@@ -605,6 +619,7 @@ struct App
     std::string model = "bake";
     std::string message;       // the outcome of the last command, for the panel
     uint32_t moveSpeed = 1;    // index into kMoveSpeeds
+    std::unique_ptr<Timeline> timeline;   // --timeline: what the CPU, the GPU and the NPU do in some frames
 
     std::string arg(const char* name, const std::string& fallback) const
     {
@@ -706,6 +721,22 @@ void runScene(App& app, const SceneEntry& scene)
     writeFile(app.filesDir + "/last_scene.txt", scene.key().data(), scene.key().size());
     const std::string title = format("%s %ux%u, %s", name.c_str(), runtime.width(), runtime.height(),
                                      app.options.networks == "npu" ? "MLPs on the NPU" : "MLPs on the CPU");
+    if (app.timeline)
+    {
+        app.timeline->info("scene", scene.scene);
+        app.timeline->info("variant", scene.variant);
+        app.timeline->info("size", format("%ux%u", runtime.width(), runtime.height()));
+        app.timeline->info("networks", app.options.networks);
+        app.timeline->info("clusterMode", runtime.clusterMode());
+        app.timeline->info("diffuseGI", runtime.diffuseBaked() ? "baked table" : "network");
+        app.timeline->info("gbuffer", runtime.primaryRaster() ? "rasterized" : "traced");
+        app.timeline->info("trainBatch", format("%.0f", runtime.bakeValue("lhs.size")));
+        app.timeline->info("numRHS", format("%.0f", runtime.bakeValue("numRHS")));
+        app.timeline->info("trainTile", std::to_string(app.options.trainTile));
+        std::string settings;
+        for (const std::string& setting : Runtime::settingNames()) settings += format("%s%s=%g", settings.empty() ? "" : " ", setting.c_str(), runtime.get(setting));
+        app.timeline->info("settings", settings);
+    }
     const CameraPose bakedCamera = runtime.camera();
     // The scene's camera speed on the desktop (Scene::getCameraSpeed; bakes before it was recorded
     // have none: Falcor's default).
@@ -754,6 +785,10 @@ void runScene(App& app, const SceneEntry& scene)
             display = std::make_unique<Display>(app.dev, app.options.shaderDir, runtime.outputImage(), app.presenter->bgra());
             displayBgra = app.presenter->bgra();
         }
+
+        // A frame of the timeline (--timeline) runs from here to the end of the iteration.
+        if (app.timeline) app.timeline->beginFrame();
+        const int64_t inputStart = Timeline::now();
 
         // What the panel asked for since the last frame.
         std::vector<std::pair<std::string, double>> sets;
@@ -825,7 +860,11 @@ void runScene(App& app, const SceneEntry& scene)
                 std::printf("unknown command %s\n", command.c_str());
             }
         }
-        if (leave) return;
+        if (leave)
+        {
+            if (app.timeline) app.timeline->abandonFrame();
+            return;
+        }
 
         // The animation follows the clock; a long gap (loading, the background) is not played back.
         // Falcor clamps its camera's step to 0.1 s, which at the phone's frame times would slow the
@@ -845,12 +884,14 @@ void runScene(App& app, const SceneEntry& scene)
             flyCamera(pose, move, cameraSpeed * kMoveSpeeds[app.moveSpeed] * seconds);
             runtime.setCamera(pose);
         }
+        if (Timeline* t = recording()) t->host(Timeline::kCpu, "app", "panel input, camera", inputStart, Timeline::now());
 
         runtime.frame(seconds);
         const auto t0 = std::chrono::steady_clock::now();
         if (!app.presenter->present(*display)) app.presenter.reset();   // made anew in the next iteration
         const double presentMs = msSince(t0);
         if (runtime.settings().mode == RenderMode::Idle) std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        const int64_t panelStart = Timeline::now();
 
         msSum += runtime.lastFrameMs();
         presentSum += presentMs;
@@ -918,6 +959,11 @@ void runScene(App& app, const SceneEntry& scene)
             runtime.printSummary();
             saveResults(runtime, *display, displayBgra, app.filesDir + "/out", app.saveEverything);
         }
+        if (Timeline* t = recording())
+        {
+            t->host(Timeline::kCpu, "app", "panel state, log", panelStart, Timeline::now());
+            t->endFrame();
+        }
     }
 }
 
@@ -950,6 +996,23 @@ void renderLoop(const std::string& filesDir, NativeResourceManager* resources, c
     deviceOptions.deviceExtensions = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
     app.dev.create(deviceOptions);
     std::printf("Vulkan device created: %s\n", app.dev.name);
+    // --timeline=<first>:<count>: what the CPU, the GPU and the NPU do in the frames first .. first + count - 1
+    // of the scene (counted from its first frame), written to <files>/out/timeline.json for
+    // ohos/tools/timeline_chart.py.
+    if (app.args.count("timeline"))
+    {
+        const std::string spec = app.arg("timeline", "");
+        const size_t colon = spec.find(':');
+        const uint32_t first = (uint32_t)std::stoul(spec.substr(0, colon));
+        const uint32_t count = colon == std::string::npos ? 30u : (uint32_t)std::stoul(spec.substr(colon + 1));
+        makeDirectories(filesDir + "/out");
+        app.timeline = std::make_unique<Timeline>();
+        app.timeline->attach(app.dev.physical, app.dev.device, app.dev.queueFamily);
+        app.timeline->plan(first, count, filesDir + "/out/timeline.json");
+        app.timeline->info("launch", launchArgs);
+        gTimeline = app.timeline.get();
+        std::printf("timeline: frames %u to %u\n", first, first + count - 1);
+    }
 
     // The first scene: the one asked for, else the last run's, else the first there is.
     app.scenes = findScenes(filesDir);
@@ -988,6 +1051,7 @@ void renderLoop(const std::string& filesDir, NativeResourceManager* resources, c
                 std::printf("FAIL %s: %s\n", current.key().c_str(), e.what());
                 status = "error in " + current.key() + ": " + e.what();
                 app.model = "bake";
+                if (app.timeline) app.timeline->abandonFrame();
             }
         }
         else

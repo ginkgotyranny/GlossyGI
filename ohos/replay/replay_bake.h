@@ -14,6 +14,12 @@
 // into the scene's buffers, its uniform block and the top-level acceleration structure. And the
 // camera can be set (setCamera), computed the way Falcor's Camera computes its shader data.
 #pragma once
+#if defined(__OHOS__) || defined(__linux__)
+#include <dirent.h>
+#include <sys/resource.h>
+#include <time.h>
+#endif
+#include <thread>
 #include "replay_vk.h"
 
 namespace replay
@@ -461,7 +467,9 @@ public:
             if (groups[a] > dev.maxGroupCount[a])
                 fail(format("%s: %u thread groups in dimension %d, the device runs at most %u", p.name.c_str(), groups[a], a, dev.maxGroupCount[a]));
         }
-        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
+        static const bool bindDiag = std::getenv("NCR_BIND_DIAG") && *std::getenv("NCR_BIND_DIAG") == '1';
+        if (bindDiag) bindDiagnosed(cb, p);
+        else vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
         const std::vector<VkDescriptorSet>& sets = alternate && !c.altSets.empty() ? c.altSets : c.sets;
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, (uint32_t)sets.size(), sets.data(), 0, nullptr);
         vkCmdDispatch(cb, groups[0], groups[1], groups[2]);
@@ -472,7 +480,81 @@ public:
                              0, 1, &barrier, 0, nullptr, 0, nullptr);
     }
 
+    /// DIAG (temporary): one vkCmdBindPipeline, with what the thread and the process did meanwhile.
+    void bindDiagnosed(VkCommandBuffer cb, Pass& p)
+    {
+#if defined(__OHOS__) || defined(__linux__)
+        struct ThreadTimes
+        {
+            std::map<std::string, std::pair<long long, std::string>> run;   // tid -> (run ns, name)
+        };
+        auto sample = [](ThreadTimes& t) {
+            DIR* dir = opendir("/proc/self/task");
+            if (!dir) return;
+            while (dirent* e = readdir(dir))
+            {
+                if (e->d_name[0] == '.') continue;
+                const std::string base = std::string("/proc/self/task/") + e->d_name;
+                long long ns = 0;
+                if (FILE* f = std::fopen((base + "/schedstat").c_str(), "r"))
+                {
+                    if (std::fscanf(f, "%lld", &ns) != 1) ns = 0;
+                    std::fclose(f);
+                }
+                char comm[64] = {};
+                if (FILE* f = std::fopen((base + "/comm").c_str(), "r"))
+                {
+                    if (!std::fgets(comm, sizeof(comm), f)) comm[0] = 0;
+                    std::fclose(f);
+                }
+                std::string name = comm;
+                while (!name.empty() && (unsigned char)name.back() < 32) name.pop_back();
+                t.run[e->d_name] = {ns, name};
+            }
+            closedir(dir);
+        };
+        static const bool threads = std::getenv("NCR_BIND_THREADS") && *std::getenv("NCR_BIND_THREADS") == '1';
+        static const bool twice = std::getenv("NCR_BIND_TWICE") && *std::getenv("NCR_BIND_TWICE") == '1';
+        ThreadTimes before, after;
+        if (threads) sample(before);
+        rusage r0 = {}, r1 = {};
+        timespec c0 = {}, c1 = {};
+        getrusage(RUSAGE_THREAD, &r0);
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0);
+        const int64_t w0 = Timeline::now();
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
+        const int64_t w1 = Timeline::now();
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
+        getrusage(RUSAGE_THREAD, &r1);
+        if (threads) sample(after);
+        auto ms = [](const timeval& a, const timeval& b) { return (b.tv_sec - a.tv_sec) * 1e3 + (b.tv_usec - a.tv_usec) / 1e3; };
+        const double wall = (w1 - w0) / 1e6;
+        const double cpu = (c1.tv_sec - c0.tv_sec) * 1e3 + (c1.tv_nsec - c0.tv_nsec) / 1e6;
+        std::printf("binddiag %s wall %.3f cpu %.3f user %.1f sys %.1f minflt %ld majflt %ld nvcsw %ld nivcsw %ld\n", p.name.c_str(), wall, cpu,
+                    ms(r0.ru_utime, r1.ru_utime), ms(r0.ru_stime, r1.ru_stime), (long)(r1.ru_minflt - r0.ru_minflt), (long)(r1.ru_majflt - r0.ru_majflt),
+                    (long)(r1.ru_nvcsw - r0.ru_nvcsw), (long)(r1.ru_nivcsw - r0.ru_nivcsw));
+        if (threads && wall > 1.0)
+        {
+            for (const auto& [tid, v] : after.run)
+            {
+                auto b = before.run.find(tid);
+                const long long d = v.first - (b == before.run.end() ? 0 : b->second.first);
+                if (d > 500000) std::printf("binddiag-thread %s tid %s ran %.2f ms during the bind\n", v.second.c_str(), tid.c_str(), d / 1e6);
+            }
+        }
+        if (twice)
+        {
+            const int64_t a = Timeline::now();
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
+            std::printf("binddiag2 %s wall %.3f\n", p.name.c_str(), (Timeline::now() - a) / 1e6);
+        }
+#else
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
+#endif
+    }
+
 private:
+    VkCommandBuffer mKeepAlive = VK_NULL_HANDLE;   // DIAG
     Buffer mDummyBuffer;
     Texture mDummyTexture;
     VkSampler mDummySampler = VK_NULL_HANDLE;
@@ -984,7 +1066,7 @@ private:
         info.scratchData.deviceAddress = (dev.address(mTlasScratch) + 255) & ~VkDeviceAddress(255);
         const VkAccelerationStructureBuildRangeInfoKHR range = {count, 0, 0, 0};
         const VkAccelerationStructureBuildRangeInfoKHR* pRange = &range;
-        VkCommandBuffer cb = dev.begin();
+        VkCommandBuffer cb = dev.begin("TLAS rebuild");
         dev.cmdBuildAS(cb, 1, &info, &pRange);
         dev.submit(cb);
     }
@@ -1071,10 +1153,13 @@ private:
             VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
             ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main", nullptr};
             ci.layout = p.layout;
+            if (dev.pipelineStats) ci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;   // DIAG
             const auto start = std::chrono::steady_clock::now();
             VK_CHECK(vkCreateComputePipelines(dev.device, VK_NULL_HANDLE, 1, &ci, nullptr, &p.pipeline));
             p.createMs = msSince(start);
             totalMs += p.createMs;
+            if (std::getenv("NCR_BIND_DIAG")) std::printf("diag: pipeline %s created in %.0f ms (%zu bytes of SPIR-V)\n", name.c_str(), p.createMs, code.size());
+            if (dev.pipelineStats) dev.printPipelineStats(p.pipeline, name);
             vkDestroyShaderModule(dev.device, module, nullptr);
         }
         for (auto& [step, c] : calls)
@@ -1100,6 +1185,227 @@ private:
             }
         }
         std::printf("pipelines: %zu passes created in %.0f ms; %zu calls in the recorded frame\n", passOrder.size(), totalMs, calls.size());
+        if (const char* e = std::getenv("NCR_BIND_EXPERIMENT"); e && *e) bindExperiment(e);
+        if (const char* k = std::getenv("NCR_KEEPALIVE"); k && *k)
+        {
+            // DIAG: one command buffer that binds the named pipelines, never submitted and never freed.
+            VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+            ai.commandPool = dev.pool;
+            ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            ai.commandBufferCount = 1;
+            VK_CHECK(vkAllocateCommandBuffers(dev.device, &ai, &mKeepAlive));
+            VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            VK_CHECK(vkBeginCommandBuffer(mKeepAlive, &bi));
+            std::stringstream names(k);
+            std::string n;
+            while (std::getline(names, n, ','))
+            {
+                const int64_t a = Timeline::now();
+                vkCmdBindPipeline(mKeepAlive, VK_PIPELINE_BIND_POINT_COMPUTE, passes.at(n).pipeline);
+                std::printf("keepalive: bound %s in %.3f ms\n", n.c_str(), (Timeline::now() - a) / 1e6);
+            }
+            VK_CHECK(vkEndCommandBuffer(mKeepAlive));
+        }
+    }
+
+    /// DIAG (temporary): when does binding a pipeline cost kernel time, and how much memory goes with it.
+    void bindExperiment(const std::string& passName)
+    {
+#if defined(__OHOS__) || defined(__linux__)
+        Pass& p = passes.at(passName);
+        auto memAvailable = []() {
+            long long kb = -1;
+            if (FILE* f = std::fopen("/proc/meminfo", "r"))
+            {
+                char line[256];
+                while (std::fgets(line, sizeof(line), f))
+                    if (std::sscanf(line, "MemAvailable: %lld kB", &kb) == 1) break;
+                std::fclose(f);
+            }
+            return kb;
+        };
+        auto bindTimed = [&](VkCommandBuffer cb, const char* what) {
+            const long long m0 = memAvailable();
+            timespec c0 = {}, c1 = {};
+            clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0);
+            const int64_t w0 = Timeline::now();
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
+            const int64_t w1 = Timeline::now();
+            clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
+            const long long m1 = memAvailable();
+            std::printf("bindexp %-44s bind %8.3f ms (thread cpu %8.3f ms), MemAvailable %+.1f MB\n", what, (w1 - w0) / 1e6,
+                        (c1.tv_sec - c0.tv_sec) * 1e3 + (c1.tv_nsec - c0.tv_nsec) / 1e6, (m1 - m0) / 1024.0);
+        };
+        auto fresh = [&]() {
+            VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+            ai.commandPool = dev.pool;
+            ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            ai.commandBufferCount = 1;
+            VkCommandBuffer cb;
+            VK_CHECK(vkAllocateCommandBuffers(dev.device, &ai, &cb));
+            VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            VK_CHECK(vkBeginCommandBuffer(cb, &bi));
+            return cb;
+        };
+        auto submitTimed = [&](VkCommandBuffer cb, const char* what) {
+            VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+            VkFence fence;
+            VK_CHECK(vkCreateFence(dev.device, &fi, nullptr, &fence));
+            VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &cb;
+            const long long m0 = memAvailable();
+            const int64_t w0 = Timeline::now();
+            VK_CHECK(vkQueueSubmit(dev.queue, 1, &si, fence));
+            const int64_t w1 = Timeline::now();
+            VK_CHECK(vkWaitForFences(dev.device, 1, &fence, VK_TRUE, 10ull * 1000 * 1000 * 1000));
+            const int64_t w2 = Timeline::now();
+            std::printf("bindexp %-44s submit %8.3f ms, wait %8.3f ms, MemAvailable %+.1f MB\n", what, (w1 - w0) / 1e6, (w2 - w1) / 1e6,
+                        (memAvailable() - m0) / 1024.0);
+            vkDestroyFence(dev.device, fence, nullptr);
+        };
+        std::printf("bindexp pass %s, MemAvailable %.1f MB\n", passName.c_str(), memAvailable() / 1024.0);
+        // A. Alternating with another pass in fresh command buffers, both with real dispatches.
+        if (const char* other = std::getenv("NCR_BIND_ALTERNATE"); other && *other)
+        {
+            auto run = [&](const std::string& name, const char* what) {
+                Pass& q = passes.at(name);
+                Call* c = nullptr;
+                for (auto& [step, x] : calls)
+                    if (x.pass == name && !c) c = &x;
+                VkCommandBuffer x = fresh();
+                const long long m0 = memAvailable();
+                const int64_t w0 = Timeline::now();
+                vkCmdBindPipeline(x, VK_PIPELINE_BIND_POINT_COMPUTE, q.pipeline);
+                const int64_t w1 = Timeline::now();
+                std::printf("bindexp %-44s bind %8.3f ms, MemAvailable %+.1f MB\n", what, (w1 - w0) / 1e6, (memAvailable() - m0) / 1024.0);
+                if (c)
+                {
+                    vkCmdBindDescriptorSets(x, VK_PIPELINE_BIND_POINT_COMPUTE, q.layout, 0, (uint32_t)c->sets.size(), c->sets.data(), 0, nullptr);
+                    vkCmdDispatch(x, (c->dims[0] + q.group[0] - 1) / q.group[0], (c->dims[1] + q.group[1] - 1) / q.group[1], (c->dims[2] + q.group[2] - 1) / q.group[2]);
+                }
+                VK_CHECK(vkEndCommandBuffer(x));
+                submitTimed(x, format("%s submitted", name.c_str()).c_str());
+                vkFreeCommandBuffers(dev.device, dev.pool, 1, &x);
+            };
+            for (int i = 0; i < 5; i++)
+            {
+                run(other, format("A%d: %s", i, other).c_str());
+                run(passName, format("A%d: %s after %s", i, passName.c_str(), other).c_str());
+            }
+        }
+        // V. The frame's order: ClusterReproject's dispatch, the counters' fill, then the bind of this pass.
+        if (const char* v = std::getenv("NCR_BIND_VARIANTS"); v && *v == '1')
+        {
+            Call* reproject = nullptr;
+            Call* self = nullptr;
+            for (auto& [step, c] : calls)
+            {
+                if (c.pass == "ClusterReproject" && !reproject) reproject = &c;
+                if (c.pass == passName && !self) self = &c;
+            }
+            auto fill = [&](VkCommandBuffer x) {
+                if (!hasBuffer("cluster.farValidationStats")) return;
+                vkCmdFillBuffer(x, buffer("cluster.farValidationStats").buffer, 0, VK_WHOLE_SIZE, 0);
+                VkMemoryBarrier barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                vkCmdPipelineBarrier(x, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+            };
+            for (int round = 0; round < 3; round++)
+            {
+                for (int variant = 0; variant < 4; variant++)
+                {
+                    VkCommandBuffer x = fresh();
+                    const char* names[4] = {"bind first", "after ClusterReproject", "after the fill", "after ClusterReproject + fill"};
+                    if ((variant == 1 || variant == 3) && reproject) dispatch(x, *reproject, reproject->dims[0], reproject->dims[1], reproject->dims[2]);
+                    if (variant >= 2) fill(x);
+                    bindTimed(x, format("V%d.%d %s", round, variant, names[variant]).c_str());
+                    if (self)
+                    {
+                        vkCmdBindDescriptorSets(x, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, (uint32_t)self->sets.size(), self->sets.data(), 0, nullptr);
+                        vkCmdDispatch(x, (self->dims[0] + p.group[0] - 1) / p.group[0], (self->dims[1] + p.group[1] - 1) / p.group[1],
+                                      (self->dims[2] + p.group[2] - 1) / p.group[2]);
+                    }
+                    VK_CHECK(vkEndCommandBuffer(x));
+                    submitTimed(x, format("V%d.%d submitted", round, variant).c_str());
+                    vkFreeCommandBuffers(dev.device, dev.pool, 1, &x);
+                }
+            }
+        }
+        // 0. With real dispatches of the pass's first recorded call: bind, dispatch, submit, wait, free; again.
+        Call* call = nullptr;
+        for (auto& [step, c] : calls)
+            if (c.pass == passName && !call) call = &c;
+        if (call)
+        {
+            const int repeats = std::getenv("NCR_BIND_EXPERIMENT_REPEATS") ? std::atoi(std::getenv("NCR_BIND_EXPERIMENT_REPEATS")) : 6;
+            for (int i = 0; i < repeats; i++)
+            {
+                VkCommandBuffer x = fresh();
+                bindTimed(x, format("E%d: fresh, bind before dispatch", i).c_str());
+                vkCmdBindDescriptorSets(x, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, (uint32_t)call->sets.size(), call->sets.data(), 0, nullptr);
+                const uint32_t g[3] = {(call->dims[0] + p.group[0] - 1) / p.group[0], (call->dims[1] + p.group[1] - 1) / p.group[1],
+                                       (call->dims[2] + p.group[2] - 1) / p.group[2]};
+                vkCmdDispatch(x, g[0], g[1], g[2]);
+                VK_CHECK(vkEndCommandBuffer(x));
+                submitTimed(x, format("E%d: dispatch %ux%ux%u groups", i, g[0], g[1], g[2]).c_str());
+                vkFreeCommandBuffers(dev.device, dev.pool, 1, &x);
+                if (i == 2)
+                {
+                    VkCommandBuffer y = fresh();
+                    bindTimed(y, "E: fresh, bind only, after a dispatch");
+                    VK_CHECK(vkEndCommandBuffer(y));
+                    vkFreeCommandBuffers(dev.device, dev.pool, 1, &y);
+                    VkCommandBuffer z = fresh();
+                    bindTimed(z, "E: fresh, bind only, again");
+                    VK_CHECK(vkEndCommandBuffer(z));
+                    vkFreeCommandBuffers(dev.device, dev.pool, 1, &z);
+                }
+                if (i == 3) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
+        }
+        // 1. A command buffer, bound once, ended, submitted three times without recording again.
+        VkCommandBuffer a = fresh();
+        bindTimed(a, "A: first bind in a fresh command buffer");
+        bindTimed(a, "A: second bind, same command buffer");
+        VK_CHECK(vkEndCommandBuffer(a));
+        submitTimed(a, "A: submitted (1)");
+        submitTimed(a, "A: submitted again (2)");
+        submitTimed(a, "A: submitted again (3)");
+        // 2. Another command buffer while A is alive.
+        VkCommandBuffer b = fresh();
+        bindTimed(b, "B: fresh command buffer while A is alive");
+        VK_CHECK(vkEndCommandBuffer(b));
+        // 3. A freed, then a new one; then the same after a pause.
+        vkFreeCommandBuffers(dev.device, dev.pool, 1, &a);
+        VkCommandBuffer c = fresh();
+        bindTimed(c, "C: fresh after A was freed (B alive)");
+        VK_CHECK(vkEndCommandBuffer(c));
+        vkFreeCommandBuffers(dev.device, dev.pool, 1, &b);
+        vkFreeCommandBuffers(dev.device, dev.pool, 1, &c);
+        for (int pause : {0, 0, 20, 100, 300})
+        {
+            if (pause) std::this_thread::sleep_for(std::chrono::milliseconds(pause));
+            VkCommandBuffer d = fresh();
+            bindTimed(d, format("D: fresh, all freed, after %d ms", pause).c_str());
+            VK_CHECK(vkEndCommandBuffer(d));
+            vkFreeCommandBuffers(dev.device, dev.pool, 1, &d);
+        }
+        // 4. Every other pass once, fresh command buffers, for comparison.
+        for (auto& [name, q] : passes)
+        {
+            if (q.raster || !q.pipeline) continue;
+            VkCommandBuffer x = fresh();
+            const long long m0 = memAvailable();
+            const int64_t w0 = Timeline::now();
+            vkCmdBindPipeline(x, VK_PIPELINE_BIND_POINT_COMPUTE, q.pipeline);
+            const int64_t w1 = Timeline::now();
+            std::printf("bindexp other %-26s bind %8.3f ms, MemAvailable %+.1f MB\n", name.c_str(), (w1 - w0) / 1e6, (memAvailable() - m0) / 1024.0);
+            VK_CHECK(vkEndCommandBuffer(x));
+            vkFreeCommandBuffers(dev.device, dev.pool, 1, &x);
+        }
+#endif
     }
 
     /// The graphics pipeline of a baked raster pass, with the render pass and framebuffer of the textures

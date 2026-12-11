@@ -274,6 +274,17 @@ struct PrefixPath
     Buffer blockSums;
     OwnPass pass;
 };
+
+/// The host's time to set a call's uniforms and record it, for the timeline's CPU lane (replay_timeline.h).
+struct RecordTime
+{
+    const std::string& pass;
+    int64_t start = Timeline::now();
+    ~RecordTime()
+    {
+        if (Timeline* t = recording()) t->host(Timeline::kCpu, "record", pass, start, Timeline::now());
+    }
+};
 }  // namespace
 
 struct Runtime::State
@@ -349,6 +360,8 @@ struct Runtime::State
 
     // Calls are recorded into one command buffer until a host step needs their results.
     VkCommandBuffer cb = VK_NULL_HANDLE;
+    std::map<std::string, VkCommandBuffer> groupCbs;   // one per group of passes, kept across frames
+    bool keepCb = false;                               // the current one is kept, not freed at the submit
     std::string pendingNames;
     std::vector<std::pair<std::string, double>> timings;   // of the frame being replayed
     double lastFrameMs = 0.0;
@@ -620,6 +633,7 @@ struct Runtime::State
     void updateScene(double seconds)
     {
         const auto start = std::chrono::steady_clock::now();
+        const int64_t hostStart = Timeline::now();
         uint32_t events = 0;
         bool moved = false;
         const Track& track = bake.track;
@@ -686,6 +700,7 @@ struct Runtime::State
         lastEvents = events;
         pendingEvents |= events;
         if (moved || events != 0) timings.push_back({format("scene update (track sample %u)", sample), msSince(start)});
+        if (Timeline* t = recording()) t->host(Timeline::kCpu, "cpu", moved ? "scene update (track sample, TLAS)" : "scene update", hostStart, Timeline::now());
     }
 
     /// The learning rate and EMA decay: fixed when asked for, otherwise Falcor's schedule continued
@@ -825,7 +840,7 @@ struct Runtime::State
         const std::string names = pendingNames;
         try
         {
-            timings.push_back({pendingNames, dev.submit(cb)});
+            timings.push_back({pendingNames, dev.submit(cb, keepCb)});
         }
         catch (const std::exception& e)
         {
@@ -833,13 +848,47 @@ struct Runtime::State
             fail(std::string(e.what()) + " while running: " + names);
         }
         cb = VK_NULL_HANDLE;
+        keepCb = false;
         pendingNames.clear();
     }
 
+    /// The command buffer the frame's next group of passes is recorded into. A group keeps its command
+    /// buffer and is recorded into it again next frame (setting keepCommandBuffers, on by default), because
+    /// freeing one costs the phone a lot: binding ConeTraceScreen makes the Maleoon driver allocate 64 MB for
+    /// that shader (it compiles to one function with over 3,000 locals and spills), the free gives the memory
+    /// back, and the next bind takes 28-44 ms of kernel time whenever the driver's page pool - about 70 MB
+    /// while the app runs - cannot serve it again. The commands recorded are the same either way.
+    /// A group is named after its first pass; every frame records the same groups.
     VkCommandBuffer record(const std::string& name)
     {
+        if (!settings.keepCommandBuffers && !groupCbs.empty())
+        {
+            // The setting was turned off in mid-run: give the kept buffers, and the driver's memory, back.
+            for (auto& [kept, c] : groupCbs) vkFreeCommandBuffers(dev.device, dev.pool, 1, &c);
+            groupCbs.clear();
+        }
+        if (cb == VK_NULL_HANDLE && settings.keepCommandBuffers)
+        {
+            auto it = groupCbs.find(name);
+            if (it == groupCbs.end())
+            {
+                VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+                ai.commandPool = dev.pool;
+                ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+                ai.commandBufferCount = 1;
+                VkCommandBuffer fresh = VK_NULL_HANDLE;
+                VK_CHECK(vkAllocateCommandBuffers(dev.device, &ai, &fresh));
+                it = groupCbs.emplace(name, fresh).first;
+            }
+            cb = it->second;
+            keepCb = true;
+            VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            VK_CHECK(vkBeginCommandBuffer(cb, &bi));   // the submit before waited for it, so it is free
+            if (Timeline* t = recording()) t->cbBegin(cb, nullptr);
+        }
         if (cb == VK_NULL_HANDLE) cb = dev.begin();
         pendingNames += (pendingNames.empty() ? "" : " + ") + name;
+        if (Timeline* t = recording()) t->cbSegment(cb, name);   // the GPU time of each pass
         return cb;
     }
 
@@ -851,7 +900,7 @@ struct Runtime::State
         if (!deferredLookup) return {};
         Call& call = *deferredLookup;
         deferredLookup = nullptr;
-        VkCommandBuffer side = dev.begin();
+        VkCommandBuffer side = dev.begin("DiffuseLookup (beside the networks)");
         bake.dispatch(side, call, call.dims[0], call.dims[1], call.dims[2], false);
         return dev.submitAsync(side);
     }
@@ -978,6 +1027,7 @@ struct Runtime::State
             flush();
             // The GPU is free until the outputs come back: the table's lookup for the rough pixels goes here.
             Device::Pending lookup = specCount + diffCount != 0 ? lookupBeside() : Device::Pending{};
+            if (Timeline* tl = recording()) tl->tag = b.role;
             const auto t0 = std::chrono::steady_clock::now();
             const uint32_t specTiles = (specCount + cfg::kTile - 1) / cfg::kTile, diffTiles = (diffCount + cfg::kTile - 1) / cfg::kTile;
             if (specCount) backend->infer(true, tiles(t.specX), tiles(t.specY), specTiles);
@@ -991,12 +1041,14 @@ struct Runtime::State
         else
         {
             const auto t0 = std::chrono::steady_clock::now();
+            const int64_t hostStart = Timeline::now();
             if (specCount)
                 cpuNetworks.inferSpec(bake.buffer(b.role + ".specInput").as<uint16_t>(), specCount, bake.buffer(b.role + ".specColor").as<float>());
             if (diffCount)
                 cpuNetworks.inferDiff(bake.buffer(b.role + ".diffInput").as<uint16_t>() + (size_t)diffInputBase, diffCount,
                                       bake.buffer(b.role + ".diffColor").as<float>() + (size_t)diffOutputBase * cfg::kOutputDim);
             timings.push_back({"networks on the CPU (" + b.role + ")", msSince(t0)});
+            if (Timeline* tl = recording()) tl->host(Timeline::kCpu, "cpu", "networks on the CPU (" + b.role + ")", hostStart, Timeline::now());
         }
     }
 
@@ -1051,6 +1103,7 @@ struct Runtime::State
         // The GPU is free until the gradients come back (the frame's training step runs inside the render
         // part, after the G-buffer: the table's lookup for the rough pixels can go here).
         Device::Pending lookup = lookupBeside();
+        if (Timeline* tl = recording()) tl->tag = b.role;
         auto t0 = std::chrono::steady_clock::now();
         std::string tileNote;
         for (const Job& j : jobs)
@@ -1113,12 +1166,14 @@ struct Runtime::State
         flush();
 
         t0 = std::chrono::steady_clock::now();
+        const int64_t adamStart = Timeline::now();
         for (const Job& j : jobs)
         {
             j.mlp->step(j.net->weightGradient.data(), learningRate, emaDecay);
             backend->weightsChanged(j.spec);
         }
         timings.push_back({"optimizer (MLPs, CPU)", msSince(t0)});
+        if (Timeline* tl = recording()) tl->host(Timeline::kCpu, "cpu", "MLP optimizer: Adam + EMA, weights to the NPU", adamStart, Timeline::now());
         trainSteps++;
     }
 
@@ -1246,6 +1301,7 @@ struct Runtime::State
 
     void dispatchWindowCall(Call& call, const Batch& b, const Window& w, uint32_t items)
     {
+        const RecordTime recordTime{call.pass};
         uint32_t dims[3] = {call.dims[0], call.dims[1], call.dims[2]};
         prepare(call, dims);
         setWindow(call, b, w, false);
@@ -1341,6 +1397,7 @@ struct Runtime::State
             if (step.isCall)
             {
                 Call& call = bake.calls.at(step.step);
+                const RecordTime recordTime{call.pass};
                 if (bake.passes.at(call.pass).raster)
                 {
                     // A draw of the scene as it is now (NeuralRadiosity::gbufferRasterPass).
@@ -1423,11 +1480,13 @@ struct Runtime::State
             {
                 flush();
                 const auto t0 = std::chrono::steady_clock::now();
+                const int64_t hostStart = Timeline::now();
                 const bool spec = step.host[2] == "spec";
                 const uint32_t count = (uint32_t)std::stoul(step.host[3]);
                 uint32_t* counts = bake.buffer(step.host[1] + ".counts").as<uint32_t>();
                 counts[spec ? 1 : 0] = prefixSum(bake.buffer(step.host[1] + (spec ? ".specIndex" : ".diffIndex")).as<uint32_t>(), count);
                 timings.push_back({"prefix sum on the CPU (" + step.host[1] + ", " + step.host[2] + ")", msSince(t0)});
+                if (Timeline* tl = recording()) tl->host(Timeline::kCpu, "cpu", "prefix sum on the CPU (" + step.host[1] + ")", hostStart, Timeline::now());
             }
             else if (what == "infer")
             {
@@ -1604,6 +1663,7 @@ const Named kNamed[] = {
     NCR_SWITCH("cameraAnimated", s.cameraAnimated),
     NCR_SETTING("timeScale", s.timeScale, float),
     NCR_SWITCH("parallelLookup", s.parallelLookup),
+    NCR_SWITCH("keepCommandBuffers", s.keepCommandBuffers),
     NCR_SWITCH("trainSchedule", t.enabled),
     NCR_SETTING("trainLrHot", t.lrHot, float),
     NCR_SETTING("trainLrCold", t.lrCold, float),
