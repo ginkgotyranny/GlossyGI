@@ -127,8 +127,12 @@ def bake(args, scene, variant, diffuse_gi, out):
     os.makedirs(out)
     mogwai = os.environ.get("MOGWAI", os.path.join(REPO, "build", "windows-vs2022", "bin", "Release", "Mogwai.exe"))
     # The phone's GPU is tile-based: the G-buffer in one draw, without the desktop's depth pre-pass
-    # (GBufferRaster.3d.slang). --props can say otherwise.
-    values = {"gbufferPrePass": False}
+    # (GBufferRaster.3d.slang). The render batch goes through the networks in one window, not the
+    # desktop default of two: one NPU run instead of two, and the rows no longer round up to a tile
+    # twice (bathroom 640x360: NPU inference 12.9 -> 7.0 ms, the second window's compaction, spatial
+    # reuse and resolve gone, a frame 9.5 ms shorter), for 16.6 MB more in the shared network I/O.
+    # --props can say otherwise.
+    values = {"gbufferPrePass": False, "renderIOChunks": 1}
     if diffuse_gi == "baked":
         # The table is only read (the pass fails with the bake_gi.bat command when it is missing).
         values["diffuseGI"] = "baked"

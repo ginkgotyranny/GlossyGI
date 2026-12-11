@@ -1558,6 +1558,42 @@ command buffer before the group runs (binding another pipeline in between releas
 raising `pool_cfg` while the phone is idle. The 64 MB would also go away if the shader were smaller or
 split, which is a change to the Falcor pass and is not done.
 
+### The render batch in one window (2026-12-10)
+
+`NeuralRadiosity::render()` passes the render batch through the networks in windows of
+`RayBatchBuffer::ioCapacity()` rows, one inference per window: `renderIOChunks()` is 2 for the cluster
+modes with a depth bank (the default `ClusterReuse+Rolling`) and 1 otherwise, and the recorded frame
+marks the loop with `host <k> windows <capacity>`, which the runtime replays. **The phone's bakes are
+made with one window since 2026-12-10** (`renderIOChunks: 1` among `bake_scene.py`'s phone defaults,
+next to `gbufferPrePass: False`); the desktop keeps two.
+
+Two windows cost more than the extra call: each window's rows round up to a whole NPU tile of 65,536,
+and the whole chain after the compaction runs twice. bathroom `static-dgi` at 640x360 has 130,775
+specular rows and no diffuse rows, i.e. 297 rows less than two full tiles, so the split turns 2 tiles
+into 2 + 1:
+
+| bathroom `static-dgi`, in the app | inference calls / tiles | NPU inference | encode (grid lookups) | decode + Resolve + CompactPass + SpatialReuse | a frame |
+|---|---|---|---|---|---|
+| two windows | 2 / 2 + 1 | 12.5 / 13.2 ms | 21.5 / 21.8 ms | 16.0 / 15.1 ms | 127.2 ms |
+| **one window** | **1 / 2** | **7.6 / 6.5 ms** | 21.3 / 21.0 ms | **11.1 / 10.3 ms** | **117.7 ms** |
+
+Each variant was measured twice (A B B A) with the phone cooling in between, and the frames are the app's
+30-frame average at frames 120 to 210 (a frame falls over the first hundred frames of a run). The encode
+is per-row work and does not change. In the network variant one window is 2 + 2 tiles in one call instead
+of 2 + 0 and 1 + 2 in two.
+
+**The cost is memory**: the shared network I/O buffer is sized by the window, so it doubles. In
+bathroom's bake `render.specInput` goes 14,811,264 -> 29,556,864 bytes (115,713 -> 230,913 rows of 128 B)
+and `render.specColor` 1,851,392 -> 3,702,784, i.e. 16.6 MB more at 640x360. At the desktop's 1280x720 it
+would be 66 MB, for nothing (CUDA has no tiles and one call is no cheaper), which is why only the phone's
+bakes change.
+
+**Checked** on the PC replayer against Falcor's reference for both modes: `static-dgi` (one call, 2 tiles,
+130,775 specular rows as Falcor) and the network variant (one call, 2 + 2 tiles, 92,423 diffuse and
+130,775 specular rows as Falcor), both "the final image and the G-buffer agree with Falcor"; the cluster
+history differs by 0.84% of its bytes where the two-window bake's own replay differs by 1.02% (the ray
+budget's atomics). Scratch: `ohos/_build/s10`.
+
 ## Stages
 
 1. Device probes (done).
