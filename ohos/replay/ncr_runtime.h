@@ -27,6 +27,7 @@
 // Shared by the command-line replayer (ncr_replay.cpp, Windows and the phone's shell) and the
 // HarmonyOS app (ohos/app). Errors are thrown as std::runtime_error.
 #pragma once
+#include <functional>
 #include "replay_vk.h"
 
 #include <memory>
@@ -58,6 +59,16 @@ struct RuntimeOptions
     uint32_t lossInterval = 0;           // every N frames, print the loss of the first training tile
     std::string dumpTrainDir;            // non-empty: write the tensors of the first training step there
     int64_t frameCount = -1;             // >= 0: Falcor's frame count for the first frame, instead of the baked frame's
+
+    /// Values for uniforms of a pass that win over the bake's and the runtime's own, for experiments:
+    /// "<pass>.<member>:<value>,..." with a value like 2u (an unsigned integer) or 1.5 (a float).
+    struct Uniform
+    {
+        std::string pass, member;
+        uint32_t bits = 0;
+    };
+    std::vector<Uniform> uniforms;
+    void addUniforms(const std::string& text);
 };
 
 /// NeuralRadiosity::RenderMode, with its values.
@@ -107,6 +118,22 @@ struct Settings
     /// takes a tile as soon as it is encoded, while the GPU encodes the next. Off: all tiles are
     /// encoded, then all are inferred.
     bool encodePerTile = true;
+    /// With fewerSubmits, for a caller that asks frame() to leave the frame's last passes on the GPU
+    /// (leaveTail): the next frame does not wait for them either. It starts while the GPU still runs them
+    /// and the caller's display pass, which lets the host prepare the next frame's first passes in that
+    /// time. Only where those last passes read nothing the next frame's start writes (the scene's data:
+    /// Runtime::tailCarried says whether a frame left its tail this way). Off: the next frame starts
+    /// when the GPU has finished the last one.
+    bool frameOverlap = true;
+    /// With frameOverlap, for a caller that gives frame() a way to ask for the next frame's input
+    /// (nextFrame): the next frame's first passes, the G-buffer and the training batch, are handed to
+    /// the GPU while this frame's last NPU tile is inferred, ahead of this frame's own last passes. The
+    /// GPU then has work through the whole frame. This frame's picture is shown later by the time those
+    /// passes take, and the next frame's input is read that much earlier. It needs a second instance of
+    /// the G-buffer targets the two frames would otherwise share (made at the first use), a still
+    /// scene geometry, and a recorded frame whose first passes need no host step (Runtime says once
+    /// why it cannot). Off: a frame starts when the frame before it has left the host.
+    bool earlyNextFrame = true;
 };
 
 /// Falcor's online training schedule (NeuralRadiosity::updateTrainSchedule): a heat between 0 and 1
@@ -170,9 +197,19 @@ public:
     /// waited for, so the caller can go on (acquire the swapchain image, record its own pass) while they
     /// run. Whatever the caller submits to the same queue afterwards runs after them. The caller must
     /// call finishFrame() before it reads any of the frame's results on the host.
-    void frame(double seconds = 0.0, bool leaveTail = false);
-    /// Waits for what frame() left on the GPU (leaveTail). The next frame() does it too.
+    /// `nextFrame` (with Settings::earlyNextFrame): called in the middle of the frame, when the next
+    /// frame's first passes can go to the GPU. The caller sets the next frame's camera in it and returns
+    /// the next frame's `seconds`; the next frame() then goes on from there and ignores its own `seconds`
+    /// (nextFrameStarted says so). It is not called in a frame that cannot start the next one.
+    void frame(double seconds = 0.0, bool leaveTail = false, const std::function<double()>& nextFrame = {});
+    bool nextFrameStarted() const;
+    /// Waits for what frame() left on the GPU (leaveTail). The next frame() does it too, unless the tail
+    /// is carried into it (Settings::frameOverlap).
     void finishFrame();
+    /// True after a frame() with leaveTail whose last passes the next frame will not wait for: the caller
+    /// need not wait for its own pass behind them either, but must call finishFrame() (and wait for its
+    /// own pass) before it reads the frame's results on the host.
+    bool tailCarried() const;
 
     uint32_t framesDone() const;
     uint32_t width() const;
@@ -231,6 +268,7 @@ public:
     uint32_t trackSamples() const;
     double trackRate() const;
     uint32_t trackSample() const;   // the sample the scene is at
+    uint32_t glossyPixels() const;  // of the last frame: the pixels the specular network answers for
 
     /// A number the bake recorded about the baked frame (replay.txt's value records), e.g. lhs.size
     /// (the training batch), numRHS, numSpecRays.

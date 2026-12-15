@@ -69,6 +69,14 @@ public:
             ci.queryType = VK_QUERY_TYPE_TIMESTAMP;
             ci.queryCount = kQueries;
             if (vkCreateQueryPool(device, &ci, nullptr, &mPool) != VK_SUCCESS) mPool = VK_NULL_HANDLE;
+            // A second pool: a frame's command buffers may still be on the GPU when the next frame's begin (the
+            // runtime's frame overlap), so two frames in a row do not share their queries.
+            if (mPool && vkCreateQueryPool(device, &ci, nullptr, &mPools[1]) != VK_SUCCESS)
+            {
+                vkDestroyQueryPool(device, mPool, nullptr);
+                mPool = VK_NULL_HANDLE;
+            }
+            mPools[0] = mPool;
         }
         std::printf("timeline: GPU timestamps %s (%u valid bits, %.3f ns per tick, compute and graphics %u)\n",
                     mPool ? "on" : "unavailable", mValidBits, mPeriod, properties.limits.timestampComputeAndGraphics);
@@ -76,7 +84,11 @@ public:
 
     void detach()
     {
-        if (mPool) vkDestroyQueryPool(mDevice, mPool, nullptr);
+        for (VkQueryPool& pool : mPools)
+        {
+            if (pool) vkDestroyQueryPool(mDevice, pool, nullptr);
+            pool = VK_NULL_HANDLE;
+        }
         mPool = VK_NULL_HANDLE;
     }
 
@@ -94,6 +106,9 @@ public:
 
     /// What the network calls that follow work on (the runtime sets the batch: render, rhs, lhs), for their names.
     std::string tag;
+    /// The frame, by the runtime's count, whose passes the command buffers begun now hold: the runtime sets it,
+    /// and it is the frame after the one being run while that frame's first passes are recorded early.
+    uint32_t owner = 0;
 
     bool active() const { return mActive; }
     bool written() const { return mWritten; }
@@ -107,35 +122,29 @@ public:
         if (!mActive) return;
         mFrame = Frame();
         mFrame.index = mCounter - 1;
-        mOpen.clear();
+        // A command buffer the frame before did not wait for stays open: it is done in this frame, and listed here.
+        mPool = mPools[mFrame.index & 1u];
         mNextQuery = 0;
         mResetPending = mPool != VK_NULL_HANDLE;
         mFrame.t0 = now();
     }
 
-    /// After the frame's last work, with every command buffer of the frame waited for: reads the
-    /// timestamps and keeps the frame; after the last planned frame writes the file.
+    /// After the frame's last work: keeps the frame (a command buffer's timestamps were read when it was
+    /// waited for, cbDone; one still on the GPU is listed in the frame it is done in); after the last
+    /// planned frame writes the file.
     void endFrame()
     {
         if (!mActive) return;
         mFrame.t1 = now();
+        mFrame.owner = owner;
         mActive = false;
-        for (Cb& c : mFrame.cbs)
-        {
-            auto read = [&](uint32_t query) -> uint64_t {
-                uint64_t value = 0;
-                if (query == kNone) return 0;
-                // The command buffer's fence was waited for: its timestamps are available.
-                if (vkGetQueryPoolResults(mDevice, mPool, query, 1, sizeof(value), &value, sizeof(value), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return 0;
-                return value;
-            };
-            c.ticks.push_back(read(c.start));
-            for (const auto& segment : c.segments) c.ticks.push_back(read(segment.second));
-        }
         if (!mOpen.empty()) mFrame.unfinished = (uint32_t)mOpen.size();
-        mOpen.clear();
         mFrames.push_back(std::move(mFrame));
-        if (mFrames.size() >= mCount) write();
+        if (mFrames.size() >= mCount)
+        {
+            mOpen.clear();
+            write();
+        }
     }
 
     /// A frame that does not run to its end (the scene is left): not kept, and not counted as recorded.
@@ -143,7 +152,6 @@ public:
     {
         if (!mActive) return;
         mActive = false;
-        mOpen.clear();
         mCounter--;
     }
 
@@ -151,6 +159,13 @@ public:
     {
         if (!mActive) return;
         mFrame.host.push_back({lane, kind, name, t0, t1});
+    }
+
+    /// A number that says something about the frame, e.g. how many glossy pixels it has.
+    void value(const char* name, double v)
+    {
+        if (!mActive) return;
+        mFrame.values.emplace_back(name, v);
     }
 
     // ---- GPU: called by the Device and the runtime.
@@ -162,6 +177,8 @@ public:
         Cb& c = mOpen[cb];
         c = Cb();
         c.open = label ? label : "";
+        c.owner = owner;
+        c.pool = mPool;
         if (!mPool) return;
         if (mResetPending)
         {
@@ -211,13 +228,27 @@ public:
     /// The host waited for the command buffer's fence from `waitStart` and saw it signalled at `t`.
     void cbDone(VkCommandBuffer cb, int64_t waitStart, int64_t t)
     {
-        if (!mActive) return;
         auto it = mOpen.find(cb);
         if (it == mOpen.end()) return;
-        it->second.waitStart = waitStart;
-        it->second.done = t;
-        host(kCpu, "wait-gpu", summary(it->second), waitStart, t);
-        mFrame.cbs.push_back(std::move(it->second));
+        if (!mActive)
+        {
+            mOpen.erase(it);   // done outside the recorded frames
+            return;
+        }
+        Cb& c = it->second;
+        c.waitStart = waitStart;
+        c.done = t;
+        // Its fence was waited for: its timestamps are available, in the pool of the frame it was begun in.
+        auto read = [&](uint32_t query) -> uint64_t {
+            uint64_t value = 0;
+            if (query == kNone || !c.pool) return 0;
+            if (vkGetQueryPoolResults(mDevice, c.pool, query, 1, sizeof(value), &value, sizeof(value), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return 0;
+            return value;
+        };
+        c.ticks.push_back(read(c.start));
+        for (const auto& segment : c.segments) c.ticks.push_back(read(segment.second));
+        host(kCpu, "wait-gpu", summary(c), waitStart, t);
+        mFrame.cbs.push_back(std::move(c));
         mOpen.erase(it);
     }
 
@@ -239,13 +270,16 @@ private:
         std::vector<std::pair<std::string, uint32_t>> segments; // name, query of its end
         int64_t submit0 = 0, submit1 = 0, waitStart = 0, done = 0;
         bool async = false;
-        std::vector<uint64_t> ticks;                            // read at endFrame: start, then each segment's end
+        uint32_t owner = 0;                                     // the runtime's frame its passes belong to
+        VkQueryPool pool = VK_NULL_HANDLE;                      // of the frame it was begun in
+        std::vector<uint64_t> ticks;                            // read when it is done: start, then each segment's end
     };
     struct Frame
     {
-        uint32_t index = 0;
+        uint32_t index = 0, owner = 0;   // owner: the runtime's count of this frame
         int64_t t0 = 0, t1 = 0;
         std::vector<Event> host;
+        std::vector<std::pair<std::string, double>> values;
         std::vector<Cb> cbs;
         bool overflow = false;
         uint32_t unfinished = 0;
@@ -298,8 +332,10 @@ private:
         for (size_t i = 0; i < mFrames.size(); i++)
         {
             const Frame& fr = mFrames[i];
-            f << (i ? ",\n" : "\n") << "{\"index\":" << fr.index << ",\"t0\":" << fr.t0 << ",\"t1\":" << fr.t1 << ",\"overflow\":" << (fr.overflow ? "true" : "false")
-              << ",\"unfinished\":" << fr.unfinished << ",\"host\":[";
+            f << (i ? ",\n" : "\n") << "{\"index\":" << fr.index << ",\"owner\":" << fr.owner << ",\"t0\":" << fr.t0 << ",\"t1\":" << fr.t1 << ",\"overflow\":" << (fr.overflow ? "true" : "false")
+              << ",\"unfinished\":" << fr.unfinished << ",\"values\":{";
+            for (size_t k = 0; k < fr.values.size(); k++) f << (k ? "," : "") << quote(fr.values[k].first) << ":" << fr.values[k].second;
+            f << "},\"host\":[";
             for (size_t k = 0; k < fr.host.size(); k++)
             {
                 const Event& e = fr.host[k];
@@ -310,7 +346,7 @@ private:
             {
                 const Cb& c = fr.cbs[k];
                 f << (k ? "," : "") << "{\"submit\":[" << c.submit0 << "," << c.submit1 << "],\"wait\":" << c.waitStart << ",\"done\":" << c.done
-                  << ",\"async\":" << (c.async ? "true" : "false") << ",\"names\":[";
+                  << ",\"async\":" << (c.async ? "true" : "false") << ",\"owner\":" << c.owner << ",\"names\":[";
                 for (size_t s = 0; s < c.segments.size(); s++) f << (s ? "," : "") << quote(c.segments[s].first);
                 f << "],\"ticks\":[";
                 for (size_t s = 0; s < c.ticks.size(); s++) f << (s ? "," : "") << c.ticks[s];
@@ -323,7 +359,8 @@ private:
     }
 
     VkDevice mDevice = VK_NULL_HANDLE;
-    VkQueryPool mPool = VK_NULL_HANDLE;
+    VkQueryPool mPool = VK_NULL_HANDLE;   // of the frame being recorded
+    VkQueryPool mPools[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     float mPeriod = 1.0f;
     uint32_t mValidBits = 0;
     std::string mDeviceName;

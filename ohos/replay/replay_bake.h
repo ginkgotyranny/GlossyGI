@@ -65,6 +65,8 @@ struct Pass
     VkPipeline opaquePipeline = VK_NULL_HANDLE;
     VkRenderPass renderPass = VK_NULL_HANDLE;
     VkFramebuffer framebuffer = VK_NULL_HANDLE;
+    VkFramebuffer framebufferTwin = VK_NULL_HANDLE;   // of the targets' second instances (Bake::makeTwins)
+    std::vector<VkImageView> framebufferExtraViews;   // the depth view behind the targets, for that framebuffer
     Buffer instanceIds;                       // 0, 1, 2, ...: the per-instance attribute a draw's first instance selects
     uint32_t width = 0, height = 0, targetCount = 0;
 };
@@ -79,6 +81,7 @@ struct Call
     std::vector<Element> elements;
     std::vector<VkDescriptorSet> sets;
     std::vector<VkDescriptorSet> altSets;            // the same with the ping-pong pairs swapped; empty if it binds none
+    std::vector<VkDescriptorSet> twinSets, twinAltSets;   // both again with the second instances (Bake::makeTwins); empty if it binds none
     std::vector<uint32_t> targets;                   // a draw of a raster pass: the textures it draws into, by SV_TARGET
     std::vector<std::array<float, 4>> clears;        // and what each is cleared to before the draw
     // How a draw uses the depth buffer the raster passes share: a depth pre-pass (no targets) clears it and
@@ -152,6 +155,11 @@ public:
     std::map<std::string, uint32_t> namedTextures;   // role, e.g. cluster.prevPos -> texture id
     std::map<uint32_t, bool> textureKept;       // a texture the runtime keeps (starts cleared, nothing to load)
     std::map<uint32_t, uint32_t> bufferSwap;    // ping-pong pairs: each buffer id -> its partner
+    // A second instance of some buffers and textures (makeTwins), for a frame that starts while the frame
+    // before it still reads its own: id -> the second instance's id. `twin`: the calls and draws recorded now
+    // use the second instances.
+    std::map<uint32_t, uint32_t> bufferTwin, textureTwin;
+    bool twin = false;
     std::map<std::string, double> values;
     VkAccelerationStructureKHR tlas = VK_NULL_HANDLE;
     Track track;
@@ -173,6 +181,7 @@ public:
             if (p.pipeline) vkDestroyPipeline(dev.device, p.pipeline, nullptr);
             if (p.opaquePipeline) vkDestroyPipeline(dev.device, p.opaquePipeline, nullptr);
             if (p.framebuffer) vkDestroyFramebuffer(dev.device, p.framebuffer, nullptr);
+            if (p.framebufferTwin) vkDestroyFramebuffer(dev.device, p.framebufferTwin, nullptr);
             if (p.renderPass) vkDestroyRenderPass(dev.device, p.renderPass, nullptr);
             if (p.instanceIds.buffer) dev.destroy(p.instanceIds);
             if (p.layout) vkDestroyPipelineLayout(dev.device, p.layout, nullptr);
@@ -470,7 +479,8 @@ public:
         static const bool bindDiag = std::getenv("NCR_BIND_DIAG") && *std::getenv("NCR_BIND_DIAG") == '1';
         if (bindDiag) bindDiagnosed(cb, p);
         else vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
-        const std::vector<VkDescriptorSet>& sets = alternate && !c.altSets.empty() ? c.altSets : c.sets;
+        const std::vector<VkDescriptorSet>& sets = twin && !c.twinSets.empty() ? (alternate && !c.twinAltSets.empty() ? c.twinAltSets : c.twinSets)
+                                                                               : (alternate && !c.altSets.empty() ? c.altSets : c.sets);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, (uint32_t)sets.size(), sets.data(), 0, nullptr);
         vkCmdDispatch(cb, groups[0], groups[1], groups[2]);
         VkMemoryBarrier barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -1079,6 +1089,113 @@ private:
         return block.rfind("gScene", 0) == 0 ? block : "call" + std::to_string(c.step) + ":" + block;
     }
 
+    void allocateSets(const Pass& p, std::vector<VkDescriptorSet>& sets)
+    {
+        sets.resize(p.setLayouts.size());
+        for (size_t set = 0; set < p.setLayouts.size(); set++)
+        {
+            VkDescriptorSetAllocateInfo da = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            da.descriptorPool = mPool;
+            da.descriptorSetCount = 1;
+            da.pSetLayouts = &p.setLayouts[set];
+            VK_CHECK(vkAllocateDescriptorSets(dev.device, &da, &sets[set]));
+        }
+    }
+
+public:
+    /// The buffer or texture a role or id stands for in the calls recorded now: its second instance while
+    /// `twin` is set and it has one.
+    Buffer& bufferNow(const std::string& role)
+    {
+        auto it = named.find(role);
+        if (it == named.end()) fail("the bake has no buffer named " + role);
+        auto second = bufferTwin.find(it->second);
+        return buffers.at(twin && second != bufferTwin.end() ? second->second : it->second);
+    }
+    Texture& textureNow(uint32_t id)
+    {
+        auto second = textureTwin.find(id);
+        return textures.at(twin && second != textureTwin.end() ? second->second : id);
+    }
+
+    /// Makes a second instance of the given textures and buffers (starting cleared) and, for every call that
+    /// binds one of them, descriptor sets with the second instances; a raster pass that draws into one gets
+    /// a second framebuffer. Afterwards `twin` chooses the instances for what is recorded. For a frame whose
+    /// first passes are handed to the GPU while the frame before it still reads its own G-buffer
+    /// (Runtime, Settings::earlyNextFrame). Nothing may be on the GPU while this runs.
+    void makeTwins(const std::set<uint32_t>& textureIds, const std::set<uint32_t>& bufferIds)
+    {
+        const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                         VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                                         VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+        for (uint32_t id : bufferIds)
+        {
+            if (bufferTwin.count(id) != 0) continue;
+            if (bufferSwap.count(id) != 0) fail("makeTwins: a buffer of a ping-pong pair");
+            const uint32_t second = buffers.rbegin()->first + 1;
+            Buffer b = dev.makeBuffer(std::max<VkDeviceSize>(buffers.at(id).size, 16), usage, true);
+            std::memset(b.data, 0, (size_t)b.size);
+            buffers[second] = b;
+            bufferLoaded[second] = false;
+            bufferTwin[id] = second;
+        }
+        for (uint32_t id : textureIds)
+        {
+            if (textureTwin.count(id) != 0) continue;
+            const Texture& t = textures.at(id);
+            bool attachment = false;
+            for (const auto& [step, c] : calls)
+                attachment = attachment || std::find(c.targets.begin(), c.targets.end(), id) != c.targets.end();
+            const uint32_t second = textures.rbegin()->first + 1;
+            Texture created = dev.makeTexture(t.format, t.bytesPerPixel, t.width, t.height, t.depth, t.mips, t.layers, t.cube, t.storage, attachment);
+            dev.initTexture(created, nullptr);
+            textures[second] = created;
+            textureKept[second] = true;
+            textureTwin[id] = second;
+        }
+        for (auto& [step, c] : calls)
+        {
+            bool binds = false;
+            for (const Element& e : c.elements)
+                binds = binds || (e.kind == "buffer" && bufferTwin.count(e.id) != 0) || (e.kind == "texture" && textureTwin.count(e.id) != 0);
+            if (!binds || !c.twinSets.empty()) continue;
+            Pass& p = passes.at(c.pass);
+            allocateSets(p, c.twinSets);
+            writeDescriptors(p, c, c.twinSets, false, true);
+            if (swaps(c))
+            {
+                allocateSets(p, c.twinAltSets);
+                writeDescriptors(p, c, c.twinAltSets, true, true);
+            }
+        }
+        for (auto& [name, p] : passes)
+        {
+            if (!p.raster || p.framebufferTwin) continue;
+            const Call* draw = nullptr;
+            for (const auto& [step, c] : calls)
+                if (c.pass == name) draw = &c;
+            bool any = false;
+            std::vector<VkImageView> views;
+            for (uint32_t i = 0; draw && i < p.targetCount; i++)
+            {
+                any = any || textureTwin.count(draw->targets[i]) != 0;
+                const auto second = textureTwin.find(draw->targets[i]);
+                views.push_back(textures.at(second != textureTwin.end() ? second->second : draw->targets[i]).storageView);
+            }
+            if (!any) continue;
+            views.insert(views.end(), p.framebufferExtraViews.begin(), p.framebufferExtraViews.end());
+            VkFramebufferCreateInfo fb = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+            fb.renderPass = p.renderPass;
+            fb.attachmentCount = (uint32_t)views.size();
+            fb.pAttachments = views.data();
+            fb.width = p.width;
+            fb.height = p.height;
+            fb.layers = 1;
+            VK_CHECK(vkCreateFramebuffer(dev.device, &fb, nullptr, &p.framebufferTwin));
+        }
+    }
+
+private:
     /// Whether a call binds a buffer of a ping-pong pair.
     bool swaps(const Call& c) const
     {
@@ -1094,7 +1211,7 @@ private:
         uint32_t setCount = 0;
         for (auto& [step, c] : calls)
         {
-            const uint32_t groups = swaps(c) ? 2 : 1;
+            const uint32_t groups = (swaps(c) ? 2 : 1) * 2;   // and each again for the second instances (makeTwins)
             uint32_t maxSet = 0;
             for (const Binding& b : passes.at(c.pass).bindings)
             {
@@ -1165,23 +1282,12 @@ private:
         for (auto& [step, c] : calls)
         {
             Pass& p = passes.at(c.pass);
-            auto allocate = [&](std::vector<VkDescriptorSet>& sets) {
-                sets.resize(p.setLayouts.size());
-                for (size_t set = 0; set < p.setLayouts.size(); set++)
-                {
-                    VkDescriptorSetAllocateInfo da = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-                    da.descriptorPool = mPool;
-                    da.descriptorSetCount = 1;
-                    da.pSetLayouts = &p.setLayouts[set];
-                    VK_CHECK(vkAllocateDescriptorSets(dev.device, &da, &sets[set]));
-                }
-            };
-            allocate(c.sets);
-            writeDescriptors(p, c, c.sets, false);
+            allocateSets(p, c.sets);
+            writeDescriptors(p, c, c.sets, false, false);
             if (swaps(c))
             {
-                allocate(c.altSets);
-                writeDescriptors(p, c, c.altSets, true);
+                allocateSets(p, c.altSets);
+                writeDescriptors(p, c, c.altSets, true, false);
             }
         }
         std::printf("pipelines: %zu passes created in %.0f ms; %zu calls in the recorded frame\n", passOrder.size(), totalMs, calls.size());
@@ -1553,6 +1659,7 @@ private:
         fb.height = p.height;
         fb.layers = 1;
         VK_CHECK(vkCreateFramebuffer(dev.device, &fb, nullptr, &p.framebuffer));
+        p.framebufferExtraViews.assign(views.begin() + p.targetCount, views.end());
 
         // The geometry instance ids, one per instance: a draw's first instance picks its own.
         uint32_t maxId = 0;
@@ -1727,12 +1834,13 @@ public:
         clears[p.targetCount].depthStencil = {1.0f, 0};
         VkRenderPassBeginInfo begin = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         begin.renderPass = p.renderPass;
-        begin.framebuffer = p.framebuffer;
+        begin.framebuffer = twin && p.framebufferTwin ? p.framebufferTwin : p.framebuffer;
         begin.renderArea = {{0, 0}, {p.width, p.height}};
         begin.clearValueCount = (uint32_t)clears.size();
         begin.pClearValues = clears.data();
         vkCmdBeginRenderPass(cb, &begin, VK_SUBPASS_CONTENTS_INLINE);
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout, 0, (uint32_t)c.sets.size(), c.sets.data(), 0, nullptr);
+        const std::vector<VkDescriptorSet>& drawSets = twin && !c.twinSets.empty() ? c.twinSets : c.sets;
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout, 0, (uint32_t)drawSets.size(), drawSets.data(), 0, nullptr);
         const VkBuffer vertexBuffers[2] = {buffers.at(vertexBuffer).buffer, p.instanceIds.buffer};
         const VkDeviceSize offsets[2] = {0, 0};
         vkCmdBindVertexBuffers(cb, 0, 2, vertexBuffers, offsets);
@@ -1787,7 +1895,7 @@ public:
 
 private:
     /// `swapped`: a buffer of a ping-pong pair is replaced by its partner.
-    void writeDescriptors(Pass& p, Call& c, const std::vector<VkDescriptorSet>& sets, bool swapped)
+    void writeDescriptors(Pass& p, Call& c, const std::vector<VkDescriptorSet>& sets, bool swapped, bool second)
     {
         for (const Element& e : c.elements)
         {
@@ -1811,7 +1919,12 @@ private:
             switch (binding->type)
             {
             case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
-                if (e.kind == "buffer") bufferInfo.buffer = buffers.at(swapped && bufferSwap.count(e.id) != 0 ? bufferSwap.at(e.id) : e.id).buffer;
+                if (e.kind == "buffer")
+                {
+                    uint32_t id = swapped && bufferSwap.count(e.id) != 0 ? bufferSwap.at(e.id) : e.id;
+                    if (second && bufferTwin.count(id) != 0) id = bufferTwin.at(id);
+                    bufferInfo.buffer = buffers.at(id).buffer;
+                }
                 w.pBufferInfo = &bufferInfo;
                 break;
             case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
@@ -1835,7 +1948,7 @@ private:
             case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
             {
                 const bool storage = binding->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-                const Texture& t = e.kind == "texture" ? textures.at(e.id) : mDummyTexture;
+                const Texture& t = e.kind == "texture" ? textures.at(second && textureTwin.count(e.id) != 0 ? textureTwin.at(e.id) : e.id) : mDummyTexture;
                 imageInfo.sampler = VK_NULL_HANDLE;
                 imageInfo.imageView = storage ? t.storageView : t.view;
                 w.pImageInfo = &imageInfo;

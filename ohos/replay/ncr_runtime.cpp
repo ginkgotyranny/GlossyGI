@@ -302,6 +302,7 @@ struct Runtime::State
     std::map<std::string, TilePath> tilePaths;
     std::map<std::string, TrainPath> trainPaths;
     std::map<std::string, PrefixPath> prefixPaths;
+    std::map<std::string, OwnPass> secondDecodes;   // by output role: DecodeOutputs bound to the buffer's second instance
     VkDescriptorPool ownPool = VK_NULL_HANDLE;
     bool useTiles = true, training = false, sharedTiles = false, useSchedule = false;
     uint32_t trainShift = 0, inferShift = 0;
@@ -345,6 +346,7 @@ struct Runtime::State
     bool poseApplied = false;
     uint32_t pendingEvents = 0;       // seen since the training schedule last advanced
     uint32_t lastEvents = 0;
+    uint32_t glossyPixels = 0;        // the render batch's specular rows, as last read
 
     // The cluster-reuse render path's state across frames (NeuralRadiosity::clusterReuse).
     bool clusterReuse = false;         // the bake's render path is that one
@@ -394,7 +396,35 @@ struct Runtime::State
     bool trainEarly = false;
     uint64_t trainInputsSerial = 0;
     std::set<std::string> countsPending;
-    std::vector<Batch*> emptyBatchChecks;   // batches taken as empty without reading their counts: checked at the next wait
+    // Batches taken as empty without reading their counts, checked when the group that writes the counts is
+    // done: its serial, 0 while it is still being recorded.
+    std::vector<std::pair<Batch*, uint64_t>> emptyBatchChecks;
+    // Settings::frameOverlap: the passes that read the scene's data (which the start of a frame writes), whether
+    // the group being recorded has one of them, the calls recorded in it, and what the last frame left on the
+    // GPU for this one to run beside: `carried`, with the calls whose uniform blocks must not be written yet.
+    std::set<std::string> scenePasses;
+    bool groupReadsScene = false;
+    std::set<const Call*> groupCalls, carriedCalls;
+    bool carried = false;
+    uint64_t carriedSerial = 0;
+    // Settings::earlyNextFrame. A frame's start (startFrame: the scene, the clocks) and its first passes, up
+    // to the first step that needs the host (earlyEnd), can run inside the frame before it (startNext):
+    // `nextStarted` then, with the step to go on from, the group those passes were submitted in, and the
+    // lookup they held back. `recFrame` is the frame the calls being recorded belong to (frame, or frame + 1
+    // inside startNext), `trainPart` / `renderPart` its mode. The G-buffer the two frames would share has a
+    // second instance (Bake::makeTwins): a frame uses the one of its parity.
+    uint32_t recFrame = 0;
+    bool trainPart = false, renderPart = false;
+    bool nextStarted = false, nextTrainPart = false, nextRenderPart = false;
+    size_t resumeIndex = 0;
+    uint64_t earlySerial = 0;
+    Call* earlyLookup = nullptr;
+    bool recordingEarly = false;
+    const std::function<double()>* nextInput = nullptr;   // the caller's, for the frame being run
+    bool leaveTailNow = false, lastWindowNow = false;
+    uint64_t lastSceneSerial = 0;        // the last group not waited for that reads the scene
+    bool twinsMade = false, twinsRefused = false;
+    bool outputTwin = false;             // the last finished frame's picture is in the second instance
     std::vector<std::pair<std::string, double>> timings;   // of the frame being replayed
     double lastFrameMs = 0.0;
 
@@ -564,6 +594,7 @@ struct Runtime::State
                 for (OwnPass* p : {&n->encode, &n->targets, &n->scatter}) p->destroy(dev);
             }
         }
+        for (auto& [key, p] : secondDecodes) p.destroy(dev);
         for (auto& [key, p] : prefixPaths)
         {
             dev.destroy(p.blockSums);
@@ -654,6 +685,14 @@ struct Runtime::State
             }
         }
         if (windowed && (!windowCompact || !windowResolve)) fail("the bake's render windows lack a CompactPass or ResolvePass call");
+        // Settings::frameOverlap: the passes that bind anything of the scene (its block, buffers, textures, the
+        // acceleration structure), and every raster pass.
+        for (const auto& [name, pass] : bake.passes)
+        {
+            bool reads = pass.raster;
+            for (const Binding& b : pass.bindings) reads = reads || b.name.rfind("gScene", 0) == 0;
+            if (reads) scenePasses.insert(name);
+        }
         // Settings::trainBesideCluster needs a recorded frame in which the training batch is complete when
         // the render counts are read: every step of the training part before "readcounts render", and the
         // training step itself after it.
@@ -911,17 +950,31 @@ struct Runtime::State
             cb = VK_NULL_HANDLE;
             keepCb = false;
             pendingNames.clear();
+            groupReadsScene = false;
+            groupCalls.clear();
         }
+        for (auto& check : emptyBatchChecks)
+            if (check.second == 0) check.second = asyncSerial;   // recorded in what was just waited for (or before)
         settle();
         countsPending.clear();
-        // A batch that was taken as empty: its counter must say so (the passes that wrote it have run now).
-        for (Batch* b : emptyBatchChecks)
+    }
+
+    /// A batch that was taken as empty: its counter must say so, once the passes that wrote it have run.
+    void checkEmptyBatches(uint64_t doneSerial)
+    {
+        for (size_t i = 0; i < emptyBatchChecks.size();)
         {
+            if (emptyBatchChecks[i].second == 0 || emptyBatchChecks[i].second > doneSerial)
+            {
+                i++;
+                continue;
+            }
+            const Batch* b = emptyBatchChecks[i].first;
             const uint32_t* counts = bake.buffer(b->role + ".counts").as<uint32_t>();
             if (counts[0] != 0 || counts[1] != 0)
                 fail(format("the %s batch was taken as empty, but its counts are %u diffuse and %u specular rows", b->role.c_str(), counts[0], counts[1]));
+            emptyBatchChecks.erase(emptyBatchChecks.begin() + (std::ptrdiff_t)i);
         }
-        emptyBatchChecks.clear();
     }
 
     /// Submits what is recorded without waiting for it: for passes whose results only later passes read.
@@ -931,9 +984,14 @@ struct Runtime::State
     {
         if (cb == VK_NULL_HANDLE) return 0;
         asyncGroups.push_back({pendingNames, dev.submitAsync(cb, keepCb), ++asyncSerial});
+        for (auto& check : emptyBatchChecks)
+            if (check.second == 0) check.second = asyncSerial;
+        if (groupReadsScene) lastSceneSerial = asyncSerial;
         cb = VK_NULL_HANDLE;
         keepCb = false;
         pendingNames.clear();
+        groupReadsScene = false;
+        groupCalls.clear();
         return asyncSerial;
     }
 
@@ -955,6 +1013,22 @@ struct Runtime::State
             timings.push_back({format("%s, submitted without a wait (%.2f ms from its submit), waited", g.names.c_str(), whole), msSince(t0)});
         }
         asyncGroups.erase(asyncGroups.begin(), asyncGroups.begin() + (std::ptrdiff_t)done);
+        // Everything up to the last group closed is done (the queue runs in order).
+        checkEmptyBatches(asyncGroups.empty() ? UINT64_MAX : asyncGroups.front().serial - 1);
+        if (carried && (asyncGroups.empty() || asyncGroups.front().serial > carriedSerial))
+        {
+            carried = false;   // the last frame's tail, left for this frame to run beside, is done
+            carriedCalls.clear();
+        }
+    }
+
+    /// A call is about to be prepared and recorded: its uniform blocks are written now, which must not happen
+    /// while the last frame's tail still runs it (Settings::frameOverlap).
+    void beforeCall(const Call& call)
+    {
+        if (carried && carriedCalls.count(&call) != 0) settle();
+        groupCalls.insert(&call);
+        if (scenePasses.count(call.pass) != 0) groupReadsScene = true;
     }
 
     /// True when the batch cannot have a row for a network: it has no specular rows by its layout, and its
@@ -992,6 +1066,13 @@ struct Runtime::State
                 VK_CHECK(vkAllocateCommandBuffers(dev.device, &ai, &fresh));
                 it = groupCbs.emplace(cbKey, fresh).first;
             }
+            // Still on the GPU (a group that was not waited for, the last frame's tail): not before it is done.
+            for (const AsyncGroup& g : asyncGroups)
+                if (g.pending.cb == it->second)
+                {
+                    settle();
+                    break;
+                }
             cb = it->second;
             keepCb = true;
             VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -1032,6 +1113,7 @@ struct Runtime::State
         if (!deferredLookup) return;
         Call& call = *deferredLookup;
         deferredLookup = nullptr;
+        beforeCall(call);
         bake.dispatch(record(call.pass), call, call.dims[0], call.dims[1], call.dims[2], false);
         if (options.perPass) flush();
     }
@@ -1039,14 +1121,14 @@ struct Runtime::State
     // Mask -> compacted index, and the count into the batch's counts (NeuralRadiosity::computeBatchCounts).
     void prefixSumGpu(const std::string& role, bool spec, uint32_t count)
     {
-        const std::string key = role + (spec ? ".spec" : ".diff");
+        const std::string key = role + (spec ? ".spec" : ".diff") + (bake.twin ? ".second" : "");
         auto it = prefixPaths.find(key);
         if (it == prefixPaths.end())
         {
             PrefixPath& created = prefixPaths[key];
             created.blockSums = dev.makeBuffer((VkDeviceSize)(count / kPrefixBlock + 1) * 4, kStorage, false);
             created.pass.create(dev, ownPool, options.shaderDir + "/PrefixSum.spv", 3, sizeof(PrefixPush), 64);
-            created.pass.bind(dev, 0, bake.buffer(role + (spec ? ".specIndex" : ".diffIndex")));
+            created.pass.bind(dev, 0, bake.bufferNow(role + (spec ? ".specIndex" : ".diffIndex")));
             created.pass.bind(dev, 1, created.blockSums);
             created.pass.bind(dev, 2, bake.buffer(role + ".counts"));
             it = prefixPaths.find(key);
@@ -1071,14 +1153,14 @@ struct Runtime::State
         for (size_t i = 0; i < copies; i++)
         {
             const auto& pair = pairs[i];
-            const Texture& from = bake.textures.at(bake.textureBoundAs(pair[0]));
+            const Texture& from = bake.textureNow(bake.textureBoundAs(pair[0]));
             const Texture& to = bake.texture(pair[1]);
             VkImageCopy region = {};
             region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             region.extent = {std::min(from.width, to.width), std::min(from.height, to.height), 1};
             vkCmdCopyImage(c, from.image, VK_IMAGE_LAYOUT_GENERAL, to.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
         }
-        const Buffer& mask = bake.buffer("render.specActive");
+        const Buffer& mask = bake.bufferNow("render.specActive");
         const Buffer& previousMask = bake.buffer("cluster.prevSpecActive");
         const VkBufferCopy copy = {0, 0, std::min(mask.size, previousMask.size)};
         vkCmdCopyBuffer(c, mask.buffer, previousMask.buffer, 1, &copy);
@@ -1115,6 +1197,27 @@ struct Runtime::State
             fail(format("the %s batch has %u diffuse rows, but the bake's diffuse GI is the baked table", b.role.c_str(), counts[0]));
         b.diffSize = b.needDiff ? counts[0] : 0;
         b.specSize = b.needSpec ? counts[1] : 0;
+        if (b.role == "render")
+        {
+            glossyPixels = b.specSize;
+            if (Timeline* t = recording()) t->value("glossyPixels", glossyPixels);
+        }
+    }
+
+    /// The pass that writes a network's outputs back to the batch's rows: the batch's own, or, for the
+    /// output buffer's second instance (Bake::makeTwins), one bound to that.
+    OwnPass& decodePass(const Batch& b, TilePath& t, bool spec)
+    {
+        const std::string role = b.role + (spec ? ".specColor" : ".diffColor");
+        if (!bake.twin || bake.bufferTwin.count(bake.named.at(role)) == 0) return spec ? t.decodeSpec : t.decodeDiff;
+        OwnPass& second = secondDecodes[role];
+        if (!second.pipeline)
+        {
+            second.create(dev, ownPool, options.shaderDir + "/DecodeOutputs.spv", 2, sizeof(DecodePush), 64);
+            second.bind(dev, 0, spec ? t.specY : t.diffY);
+            second.bind(dev, 1, bake.bufferNow(role));
+        }
+        return second;
     }
 
     // Network inference of one batch: the diffuse rows through DiffNet, the specular rows through SpecNet.
@@ -1136,7 +1239,8 @@ struct Runtime::State
             TilePath& t = tilePath(b);
             const uint32_t specTiles = (specCount + cfg::kTile - 1) / cfg::kTile, diffTiles = (diffCount + cfg::kTile - 1) / cfg::kTile;
             VkCommandBuffer c = VK_NULL_HANDLE;
-            if (settings.fewerSubmits && settings.encodePerTile && !options.perPass && specTiles + diffTiles > 1)
+            const bool startNextWanted = lastWindowNow && &b == &batches.at("render") && specCount + diffCount != 0 && canStartNext();
+            if (settings.fewerSubmits && settings.encodePerTile && !options.perPass && (specTiles + diffTiles > 1 || startNextWanted))
             {
                 // A submit per NPU tile, none waited for here: the NPU takes a tile when its encode is done,
                 // and the GPU encodes the next tile meanwhile. What was recorded before (the passes that
@@ -1153,6 +1257,9 @@ struct Runtime::State
                     encoded.push_back(flushAsync());
                 }
                 Device::Pending lookup = lookupBeside();   // behind the encodes, if no training step took it
+                // The GPU has the encodes to do and then nothing until the last tile is inferred: the next
+                // frame's first passes go behind them now (Settings::earlyNextFrame).
+                if (startNextWanted) startNext();
                 if (Timeline* tl = recording()) tl->tag = b.role;
                 double npuMs = 0.0;
                 for (uint32_t i = 0; i < specTiles + diffTiles; i++)
@@ -1183,8 +1290,8 @@ struct Runtime::State
                 lookupDone(lookup);
             }
             c = record("outputs to rows (" + b.role + ")");
-            if (specCount) t.decodeSpec.dispatch(c, DecodePush{specCount, 0}, specCount);
-            if (diffCount) t.decodeDiff.dispatch(c, DecodePush{diffCount, diffOutputBase}, diffCount);
+            if (specCount) decodePass(b, t, true).dispatch(c, DecodePush{specCount, 0}, specCount);
+            if (diffCount) decodePass(b, t, false).dispatch(c, DecodePush{diffCount, diffOutputBase}, diffCount);
         }
         else
         {
@@ -1367,6 +1474,7 @@ struct Runtime::State
     // what depends on the sample counts the host knows at that point (NeuralRadiosity.cpp).
     void prepare(Call& call, uint32_t dims[3])
     {
+        beforeCall(call);
         // The panel's switches, where Falcor puts them (NeuralRadiosity.cpp). Untouched, they are the baked values.
         if (call.pass == "SampleRHS")
         {
@@ -1412,6 +1520,7 @@ struct Runtime::State
         // The frame counter seeds the samplers. The baked frame keeps Falcor's own uniforms unless it
         // is replayed as another frame.
         const uint32_t firstCount = options.frameCount >= 0 ? (uint32_t)options.frameCount : bake.frameCount;
+        const uint32_t frame = recFrame;   // the frame this call belongs to: the next one inside startNext
         if (frame > 0 || firstCount != bake.frameCount)
         {
             set("batchCount", firstCount + frame);
@@ -1484,12 +1593,20 @@ struct Runtime::State
         set("firstWindow", first ? 1u : 0u);
     }
 
+    /// RuntimeOptions::uniforms, after everything else that sets this call's uniforms.
+    void overrideUniforms(Call& call)
+    {
+        for (const RuntimeOptions::Uniform& u : options.uniforms)
+            if (u.pass == call.pass && bake.hasUniform(call, "g" + call.pass, u.member)) bake.setUniform(call, "g" + call.pass, u.member, u.bits);
+    }
+
     void dispatchWindowCall(Call& call, const Batch& b, const Window& w, uint32_t items)
     {
         const RecordTime recordTime{call.pass};
         uint32_t dims[3] = {call.dims[0], call.dims[1], call.dims[2]};
         prepare(call, dims);
         setWindow(call, b, w, false);
+        overrideUniforms(call);
         if (items != UINT32_MAX) dims[0] = items;
         if (dims[0] == 0) return;
         bake.dispatch(record(call.pass), call, dims[0], dims[1], dims[2], call.pass == "ClusterSpatialReuse" && clusterAlternate);
@@ -1533,6 +1650,7 @@ struct Runtime::State
                 if (!windowSpatial) fail("the bake has no ClusterSpatialReuse call for a frame with specular pixels");
                 dispatchWindowCall(*windowSpatial, b, w, w.specCount);
             }
+            lastWindowNow = begin + count >= total;
             // An empty render window still owes the online optimizer its update.
             if (count != 0 || pendingTrain)
             {
@@ -1546,6 +1664,7 @@ struct Runtime::State
                 }
                 if (count != 0) inferRows(b, w.specCount, w.diffCount);
             }
+            lastWindowNow = false;
             lookupNow();   // if no network ran that it could go beside: ResolvePass shows what it writes
             dispatchWindowCall(*windowResolve, b, w, UINT32_MAX);
             begin += count;
@@ -1553,28 +1672,45 @@ struct Runtime::State
         return end;
     }
 
-    void runFrame(double seconds, bool leaveTail)
+    /// The part of a frame before its program: the scene as it is `seconds` later, the camera's history, the
+    /// clocks. For the frame `recFrame`, whose mode it latches (trainPart, renderPart).
+    void startFrame(double seconds)
     {
-        settle();   // what the frame before left on the GPU (leaveTail), if the caller did not wait for it
-        timings.clear();
         updateScene(seconds);
         // What the camera was in the last frame is this frame's "previous" camera, whichever way
         // the scene got its camera for this frame (the bake, a track sample, the caller).
-        if (frame > 0 && haveLastCamera) bake.setCameraHistory(lastCamera);
+        if (recFrame > 0 && haveLastCamera) bake.setCameraHistory(lastCamera);
         if (clearClusterHistory && clusterReuse) clearHistoryNow();
         // The pass's CPU-side counters for this frame; the baked frame ran with Falcor's.
-        if (clusterReuse && frame > 0) clusterClock.advance(geometryMoved, bake.viewChanged(), clusterHistoryValid);
+        if (clusterReuse && recFrame > 0) clusterClock.advance(geometryMoved, bake.viewChanged(), clusterHistoryValid);
+        if (Timeline* t = recording()) t->value(recFrame == frame ? "viewChanged" : "nextViewChanged", recFrame > 0 && bake.viewChanged() ? 1.0 : 0.0);
         const RenderMode mode = settings.mode;
-        const bool trainPart = mode == RenderMode::Train || mode == RenderMode::OnlineTrain;
-        const bool renderPart = mode == RenderMode::Render || mode == RenderMode::OnlineTrain;
+        trainPart = mode == RenderMode::Train || mode == RenderMode::OnlineTrain;
+        renderPart = mode == RenderMode::Render || mode == RenderMode::OnlineTrain;
         // Falcor updates the schedule before the frame's training step, with the events since the
         // last training frame; the baked frame keeps its values.
         if (trainPart && hasTrainPart)
         {
-            if (useSchedule && frame > 0) schedule.advance(pendingEvents);
+            if (useSchedule && recFrame > 0) schedule.advance(pendingEvents);
             pendingEvents = 0;
         }
-        for (size_t index = 0; index < bake.program.size(); index++)
+    }
+
+    /// A step the host has to wait for the GPU at (or does work of its own): where a frame's early part ends.
+    bool waitsForHost(const Step& step)
+    {
+        if (step.isCall) return false;
+        const std::string& what = step.host[0];
+        if (what == "infer") return !knownEmpty(batches.at(step.host[1]));
+        if (what == "clearcounts" || what == "prefixsum") return options.cpuPrefixSum;
+        return what == "train" || what == "readcounts" || what == "windows";
+    }
+
+    /// Runs the recorded program from step `from`. `early`: only as far as the host need not wait, recording
+    /// the passes without submitting them; returns the step to go on from.
+    size_t runProgram(size_t from, bool early)
+    {
+        for (size_t index = from; index < bake.program.size(); index++)
         {
             const Step& step = bake.program[index];
             // The training samples come from this frame's G-buffer where the bake takes them from the screen:
@@ -1582,6 +1718,7 @@ struct Runtime::State
             const bool forSamples = poolSampling && trainPart && !renderPart && index < poolSampleStep && !isTrainStep(step) &&
                                     !(step.isCall && bake.calls.at(step.step).pass == "DiffuseLookup");
             if (!(isTrainStep(step) ? trainPart : renderPart) && !forSamples) continue;
+            if (early && waitsForHost(step)) return index;
             if (step.isCall)
             {
                 Call& call = bake.calls.at(step.step);
@@ -1593,6 +1730,7 @@ struct Runtime::State
                     // buffer. A submit alone costs 1.2-1.5 ms on the phone, so a pass's own time is the
                     // difference of two runs: (time with K - time with 1) / (K - 1).
                     const int repeat = options.perPass && std::getenv("NCR_BENCH_REPEAT") ? std::max(1, std::atoi(std::getenv("NCR_BENCH_REPEAT"))) : 1;
+                    beforeCall(call);
                     VkCommandBuffer c = record(call.pass + (repeat > 1 ? " x" + std::to_string(repeat) : ""));
                     for (int r = 0; r < repeat; r++) bake.draw(c, call);
                     if (options.perPass) flush();
@@ -1604,6 +1742,7 @@ struct Runtime::State
                 if (!settings.mirrorAlbedo && call.pass == "MirrorAlbedoHalf") continue;
                 uint32_t dims[3] = {call.dims[0], call.dims[1], call.dims[2]};
                 prepare(call, dims);
+                overrideUniforms(call);
                 if (call.pass == "ConeTrace")
                 {
                     // One thread group per specular sample, and a group strides over further samples when
@@ -1625,7 +1764,7 @@ struct Runtime::State
                 if (call.pass == "DiffuseLookup" && settings.parallelLookup && useTiles && !options.perPass)
                 {
                     // Not here: beside the networks (lookupBeside), or before ResolvePass if none runs.
-                    deferredLookup = &call;
+                    (early ? earlyLookup : deferredLookup) = &call;
                     continue;
                 }
                 if (call.pass == "ResolvePass") lookupNow();
@@ -1684,7 +1823,7 @@ struct Runtime::State
                 {
                     // No row can be there: nothing to read back, nothing to encode, nothing to wait for.
                     b.diffSize = b.specSize = 0;
-                    emptyBatchChecks.push_back(&b);
+                    emptyBatchChecks.push_back({&b, 0});
                 }
                 else
                 {
@@ -1699,7 +1838,15 @@ struct Runtime::State
             }
             else if (what == "readcounts")
             {
-                flush();   // the passes that follow are dispatched for this frame's count
+                // The passes that follow are dispatched for this frame's count. Where the frame's first passes
+                // went to the GPU early, only they are waited for: the frame before may still have its last ones there.
+                if (earlySerial != 0 && cb == VK_NULL_HANDLE)
+                {
+                    waitFor(earlySerial);
+                    countsPending.clear();
+                }
+                else flush();
+                earlySerial = 0;
                 readCounts(batches.at(step.host[1]));
                 // The training batch is complete and its counts are readable now: its inputs can be encoded
                 // here, ahead of the cluster passes, which then run beside the NPU (trainStep).
@@ -1739,13 +1886,182 @@ struct Runtime::State
                 fail("unknown host step " + what);
             }
         }
+        return bake.program.size();
+    }
+
+    /// The buffers and textures the next frame's first passes write and this frame's last passes still read
+    /// get a second instance (once). False, with a line that says why, when the recorded frame shares
+    /// something between the two that cannot have one.
+    bool makeTwins(size_t earlyEnd)
+    {
+        if (twinsMade || twinsRefused) return twinsMade;
+        auto bound = [&](const Call& c, std::set<uint32_t>& textures, std::set<uint32_t>& buffers) {
+            for (const Element& e : c.elements)
+            {
+                if (e.kind == "texture") textures.insert(e.id);
+                if (e.kind == "buffer") buffers.insert(e.id);
+            }
+            for (uint32_t target : c.targets) textures.insert(target);
+        };
+        // The first passes: the program up to where the host is needed. The last ones: after the last step the
+        // host is needed at, and what the runtime adds to them (the outputs' rows, the previous-frame copies,
+        // the picture the caller shows).
+        std::set<uint32_t> earlyTextures, earlyBuffers, lateTextures, lateBuffers;
+        size_t lastWait = 0;
+        for (size_t i = 0; i < bake.program.size(); i++)
+            if (waitsForHost(bake.program[i]) || (!bake.program[i].isCall && bake.program[i].host[0] == "infer")) lastWait = i;
+        std::string lateScene;
+        for (size_t i = 0; i < bake.program.size(); i++)
+        {
+            if (!bake.program[i].isCall) continue;
+            const Call& c = bake.calls.at(bake.program[i].step);
+            if (i < earlyEnd) bound(c, earlyTextures, earlyBuffers);
+            if (i > lastWait)
+            {
+                bound(c, lateTextures, lateBuffers);
+                if (scenePasses.count(c.pass) != 0) lateScene = c.pass;
+            }
+        }
+        for (const char* path : {"gDir", "gNormal", "gPos", "gRoughness"}) lateTextures.insert(bake.textureBoundAs(path));
+        lateTextures.insert(outputTexture);
+        for (const char* role : {"render.specActive", "render.specColor", "render.diffColor"})
+            if (bake.hasBuffer(role)) lateBuffers.insert(bake.named.at(role));
+        std::set<uint32_t> textures, buffers;
+        for (uint32_t id : earlyTextures) if (lateTextures.count(id) != 0) textures.insert(id);
+        for (uint32_t id : earlyBuffers) if (lateBuffers.count(id) != 0) buffers.insert(id);
+        // What may have a second instance: a texture the frame writes anew (not one the runtime keeps from
+        // frame to frame), a buffer of the render batch.
+        std::string refused = lateScene.empty() ? "" : lateScene + " among the frame's last passes reads the scene";
+        for (uint32_t id : textures)
+            if (!bake.textures.at(id).storage || bake.textureKept[id]) refused = format("texture %u is kept from frame to frame", id);
+        for (uint32_t id : buffers)
+        {
+            bool renderBatch = false;
+            for (const auto& [role, named] : bake.named) renderBatch = renderBatch || (named == id && role.rfind("render.", 0) == 0);
+            if (!renderBatch || bake.bufferSwap.count(id) != 0) refused = format("buffer %u is not the render batch's own", id);
+        }
+        if (!refused.empty())
+        {
+            std::printf("early next frame: not with this bake (%s)\n", refused.c_str());
+            twinsRefused = true;
+            return false;
+        }
+        settle();   // nothing on the GPU while descriptor sets are made
+        bake.makeTwins(textures, buffers);
+        size_t bytes = 0;
+        for (uint32_t id : textures) bytes += (size_t)bake.textures.at(id).width * bake.textures.at(id).height * bake.textures.at(id).bytesPerPixel;
+        for (uint32_t id : buffers) bytes += (size_t)bake.buffers.at(id).size;
+        std::printf("early next frame: a second instance of %zu textures and %zu buffers (%.1f MB), so that a frame's first passes can run "
+                    "before the last passes of the frame before it\n", textures.size(), buffers.size(), (double)bytes / (1024.0 * 1024.0));
+        twinsMade = true;
+        return true;
+    }
+
+    /// Whether the next frame's first passes can go to the GPU now, from inside this frame (startNext).
+    bool canStartNext()
+    {
+        if (!nextInput || !*nextInput || !leaveTailNow || nextStarted || recordingEarly) return false;
+        if (!settings.fewerSubmits || !settings.frameOverlap || !settings.earlyNextFrame || options.perPass || options.cpuPrefixSum || !useTiles) return false;
+        if (twinsRefused || clearClusterHistory) return false;
+        // The scene's update must not need the GPU (a moving geometry's acceleration structure is rebuilt there
+        // and waited for), and the next frame must render as this one does.
+        if (bake.track.movesGeometry && settings.animate) return false;
+        const RenderMode mode = settings.mode;
+        if (!(mode == RenderMode::Render || mode == RenderMode::OnlineTrain) || !renderPart) return false;
+        return true;
+    }
+
+    /// The next frame's start and first passes, from inside this frame: recorded and handed to the GPU behind
+    /// what this frame has there, ahead of this frame's own last passes.
+    void startNext()
+    {
+        // First whether it can be done at all, before anything of the next frame is touched: the passes up to
+        // the first step that needs the host, and the second instances they write into.
+        size_t end = 0;
+        while (end < bake.program.size() && !waitsForHost(bake.program[end])) end++;
+        if (end == 0 || !makeTwins(end)) return;
+        // This frame's passes that read the scene must be done before the scene changes (the cluster passes).
+        waitFor(lastSceneSerial);
+        const bool nowTrain = trainPart, nowRender = renderPart;
+        recFrame = frame + 1;
+        if (gTimeline) gTimeline->owner = recFrame;
+        // The scene block still holds this frame's camera: the next frame's "previous" one.
+        lastCamera = bake.cameraHistory();
+        haveLastCamera = true;
+        const double seconds = (*nextInput)();
+        startFrame(seconds);
+        nextTrainPart = trainPart;
+        nextRenderPart = renderPart;
+        if (renderPart)
+        {
+            bake.twin = (recFrame & 1u) != 0;
+            recordingEarly = true;
+            resumeIndex = runProgram(0, true);
+            recordingEarly = false;
+            earlySerial = flushAsync();
+        }
+        else
+        {
+            resumeIndex = 0;   // the scene is the next frame's already; its program starts when its frame() does
+            earlySerial = 0;
+        }
+        nextStarted = true;
+        recFrame = frame;
+        if (gTimeline) gTimeline->owner = recFrame;
+        bake.twin = twinsMade && (frame & 1u) != 0;
+        trainPart = nowTrain;
+        renderPart = nowRender;
+    }
+
+    void runFrame(double seconds, bool leaveTail, const std::function<double()>* next)
+    {
+        // What the frame before left on the GPU (leaveTail), if the caller did not wait for it. With
+        // Settings::frameOverlap it goes on running beside this frame's start: the first wait of the frame
+        // closes it (the queue runs in order), and beforeCall and record guard what it still uses.
+        if (!carried) settle();
+        timings.clear();
+        recFrame = frame;
+        if (gTimeline) gTimeline->owner = recFrame;
+        bake.twin = twinsMade && (frame & 1u) != 0;
+        size_t from = 0;
+        if (nextStarted)
+        {
+            // The frame before started this one (startNext): its scene and clocks are set, its first passes are on the GPU.
+            nextStarted = false;
+            trainPart = nextTrainPart;
+            renderPart = nextRenderPart;
+            from = resumeIndex;
+            deferredLookup = earlyLookup;
+            earlyLookup = nullptr;
+        }
+        else
+        {
+            startFrame(seconds);
+        }
+        nextInput = next;
+        leaveTailNow = leaveTail;
+        lastWindowNow = false;
+        runProgram(from, false);
+        nextInput = nullptr;
         if (trainEarly) trainStep(*trainJobsBatch);   // prepared, and the recorded frame never came to its training step
         lookupNow();
         // The last passes write what only the next frame and the caller's display pass read, both on the GPU.
-        if (leaveTail && settings.fewerSubmits && !options.perPass && emptyBatchChecks.empty()) flushAsync();
+        if (leaveTail && settings.fewerSubmits && !options.perPass)
+        {
+            // The next frame's start writes the scene's data (camera, animation) and the uniform blocks of its
+            // first calls: the tail may run beside it when it reads none of the former (carriedCalls: the latter).
+            const bool beside = settings.frameOverlap && cb != VK_NULL_HANDLE && !groupReadsScene && (asyncGroups.empty() || nextStarted);
+            if (beside) carriedCalls = groupCalls;
+            carriedSerial = flushAsync();
+            carried = beside;
+        }
         else flush();
-        lastCamera = bake.cameraHistory();
-        haveLastCamera = true;
+        if (!nextStarted)   // else the scene block holds the next frame's camera already, and startNext kept this one's
+        {
+            lastCamera = bake.cameraHistory();
+            haveLastCamera = true;
+        }
+        outputTwin = bake.twin;
         lastFrameMs = 0.0;
         for (const auto& [name, ms] : timings) lastFrameMs += ms;
         frame++;
@@ -1764,17 +2080,28 @@ Runtime::Runtime(Device& dev, const std::string& bakeDir, const std::string& mod
 {
 }
 
-Runtime::~Runtime() = default;
+Runtime::~Runtime()
+{
+    // What a frame left on the GPU (leaveTail) must be done before the resources go.
+    if (s) vkDeviceWaitIdle(s->dev.device);
+}
 
-void Runtime::frame(double seconds, bool leaveTail) { s->runFrame(seconds, leaveTail); }
+void Runtime::frame(double seconds, bool leaveTail, const std::function<double()>& nextFrame) { s->runFrame(seconds, leaveTail, nextFrame ? &nextFrame : nullptr); }
+bool Runtime::nextFrameStarted() const { return s->nextStarted; }
 void Runtime::finishFrame() { s->finishFrame(); }
+bool Runtime::tailCarried() const { return s->carried; }
 uint32_t Runtime::framesDone() const { return s->frame; }
 uint32_t Runtime::width() const { return s->bake.width; }
 uint32_t Runtime::height() const { return s->bake.height; }
 uint32_t Runtime::bakedFrame() const { return s->bake.frameCount; }
 double Runtime::lastFrameMs() const { return s->lastFrameMs; }
 const std::vector<std::pair<std::string, double>>& Runtime::lastTimings() const { return s->timings; }
-const Texture& Runtime::outputImage() const { return s->bake.textures.at(s->outputTexture); }
+const Texture& Runtime::outputImage() const
+{
+    // Of the last finished frame: a frame writes the instance of its parity (Settings::earlyNextFrame).
+    auto second = s->bake.textureTwin.find(s->outputTexture);
+    return s->bake.textures.at(s->outputTwin && second != s->bake.textureTwin.end() ? second->second : s->outputTexture);
+}
 bool Runtime::trains() const { return s->training; }
 uint32_t Runtime::trainSteps() const { return s->trainSteps; }
 TrainSchedule& Runtime::schedule() { return s->schedule; }
@@ -1814,7 +2141,34 @@ double Runtime::animationLength() const { return s->bake.track.loopSeconds; }
 double Runtime::animationTime() const { return s->animationTime; }
 uint32_t Runtime::trackSamples() const { return s->bake.track.samples; }
 double Runtime::trackRate() const { return s->bake.track.rate; }
+void RuntimeOptions::addUniforms(const std::string& text)
+{
+    std::istringstream parts(text);
+    std::string part;
+    while (std::getline(parts, part, ','))
+    {
+        const size_t dot = part.find('.'), colon = part.find(':');
+        if (dot == std::string::npos || colon == std::string::npos || dot > colon) fail("a uniform is <pass>.<member>:<value>, not " + part);
+        Uniform u;
+        u.pass = part.substr(0, dot);
+        u.member = part.substr(dot + 1, colon - dot - 1);
+        const std::string value = part.substr(colon + 1);
+        if (!value.empty() && value.back() == 'u')
+        {
+            u.bits = (uint32_t)std::stoul(value.substr(0, value.size() - 1));
+        }
+        else
+        {
+            const float f = std::stof(value);
+            std::memcpy(&u.bits, &f, 4);
+        }
+        std::printf("uniform %s.%s is %s in every frame\n", u.pass.c_str(), u.member.c_str(), value.c_str());
+        uniforms.push_back(u);
+    }
+}
+
 uint32_t Runtime::trackSample() const { return s->sample; }
+uint32_t Runtime::glossyPixels() const { return s->glossyPixels; }
 
 void Runtime::setAnimationTime(double seconds)
 {
@@ -1884,6 +2238,8 @@ const Named kNamed[] = {
     NCR_SWITCH("fewerSubmits", s.fewerSubmits),
     NCR_SWITCH("trainBesideCluster", s.trainBesideCluster),
     NCR_SWITCH("encodePerTile", s.encodePerTile),
+    NCR_SWITCH("frameOverlap", s.frameOverlap),
+    NCR_SWITCH("earlyNextFrame", s.earlyNextFrame),
     NCR_SWITCH("trainSchedule", t.enabled),
     NCR_SETTING("trainLrHot", t.lrHot, float),
     NCR_SETTING("trainLrCold", t.lrCold, float),
@@ -1957,6 +2313,7 @@ void Runtime::writeResults(const std::string& dir) const
 
 void Runtime::saveCheckpoint(const std::string& path) const
 {
+    s->settle();   // the grids are read on the host
     const State& st = *s;
     if (!st.training) fail("saveCheckpoint: nothing was trained (the grids' masters live on the GPU only when training)");
     const float* masters[4] = {st.primGrid.master.as<float>(), st.clsGrid.master.as<float>(), st.diffNet.master.data(), st.specNet.master.data()};

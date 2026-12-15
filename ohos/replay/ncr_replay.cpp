@@ -41,7 +41,10 @@
 //                     ncr_<net>_train_<N>_fp16.om)
 //   --lr X, --ema X   fixed learning rate and EMA decay instead of the training schedule
 //   --no-train        skip recorded training steps
+//   --overlap         run the frames as the app does: a frame's last passes are not waited for, and the next
+//                     frame's first passes may start inside it (Settings frameOverlap, earlyNextFrame)
 //   --loss N          every N frames print the training loss of the first tile, computed on the CPU
+//   --uniform P.M:V   a pass's uniform in every frame, e.g. ClusterSpatialReuse.numTaps:2u (for experiments; several: a comma between)
 //   --dump-train      write the tensors of the first training step for ohos/tools/train_check.py
 //   --copy-tiles      with npu: keep the tiles in ordinary memory and copy them to and from the NPU,
 //                     instead of sharing one buffer between Vulkan and NNRt
@@ -85,7 +88,7 @@ int run(int argc, char** argv)
     uint32_t frames = 1;
     double dt = 0.0;
     int startSample = -1;
-    bool listSettings = false;
+    bool listSettings = false, overlap = false;
     std::vector<std::pair<std::string, double>> settings;
     std::vector<std::pair<uint32_t, std::pair<std::string, double>>> settingsAt;   // frame, setting
     std::vector<float> cameraValues;
@@ -132,6 +135,7 @@ int run(int argc, char** argv)
             if (cameraValues.size() != 9) fail("--camera takes nine numbers: position, target, up");
         }
         else if (arg == "--no-train") options.noTrain = true;
+        else if (arg == "--overlap") overlap = true;
         else if (arg == "--dump-train") options.dumpTrainDir = outDir;
         else if (arg == "--copy-tiles") options.copyTiles = true;
         else if (arg == "--cpu-prefix-sum") options.cpuPrefixSum = true;
@@ -141,6 +145,7 @@ int run(int argc, char** argv)
         else if (arg == "--frames" && hasValue) frames = (uint32_t)std::stoul(argv[++i]);
         else if (arg == "--train-tile" && hasValue) options.trainTile = (uint32_t)std::stoul(argv[++i]);
         else if (arg == "--loss" && hasValue) options.lossInterval = (uint32_t)std::stoul(argv[++i]);
+        else if (arg == "--uniform" && hasValue) options.addUniforms(argv[++i]);
         else if (arg == "--lr" && hasValue) options.learningRate = std::stof(argv[++i]);
         else if (arg == "--ema" && hasValue) options.emaDecay = std::stof(argv[++i]);
         else fail("unknown option " + arg);
@@ -161,7 +166,6 @@ int run(int argc, char** argv)
         gTimeline = &timeline;
     }
     Runtime runtime(dev, bakeDir, model, options);
-    Display display(dev, options.shaderDir, runtime.outputImage(), false);
     for (const auto& [name, value] : settings)
         if (!runtime.set(name, value)) fail("no setting named " + name + " (--list-settings)");
     if (listSettings)
@@ -190,7 +194,11 @@ int run(int argc, char** argv)
         for (const auto& [at, setting] : settingsAt)
             if (at == frame && !runtime.set(setting.first, setting.second)) fail("no setting named " + setting.first + " (--list-settings)");
         if (gTimeline) gTimeline->beginFrame();
-        runtime.frame(frame == 0 ? 0.0 : dt);
+        // --overlap: as the app runs its frames. The next frame's time step is asked for inside the frame; the
+        // last frame starts no next one.
+        const std::function<double()> next = [&]() { return dt; };
+        if (overlap) runtime.frame(frame == 0 ? 0.0 : dt, true, frame + 1 < frames ? next : std::function<double()>());
+        else runtime.frame(frame == 0 ? 0.0 : dt);
         if (gTimeline) gTimeline->endFrame();
         frameMs.push_back(runtime.lastFrameMs());
         events |= runtime.lastEvents();
@@ -227,7 +235,9 @@ int run(int argc, char** argv)
     runtime.printSummary();
 
     // Everything the passes wrote, for the comparison with Falcor, and the image as it is shown.
+    runtime.finishFrame();
     runtime.writeResults(outDir);
+    Display display(dev, options.shaderDir, runtime.outputImage(), false);   // of the last frame: the instance its picture is in
     VkCommandBuffer cb = dev.begin();
     display.record(cb);
     dev.submit(cb);

@@ -24,7 +24,11 @@
 // --model=bake|<checkpoint path>, --train-tile=<n>, --no-train, --copy-tiles, --cpu-prefix-sum,
 // --loss=<every n frames>, --log-every=<n frames>, --set=<name>:<value>[,<name>:<value>...] (settings
 // of the panel, see Runtime::settingNames), --dt=<seconds> (animation step per frame instead of the
-// clock), --save-at=<frame>: after that frame write display.bin, trained.ckpt and schedule.txt to
+// clock), --camera=<position x,y,z>,<target x,y,z> (the view to start from instead of the scene's; the log
+// gives the current one with every frame it lists), --camera-sway=<yaw degrees>,<right>,<forward>,<period
+// seconds>[,<first frame>[,<frames>]] (the camera swings about that view, see CameraSway),
+// --uniform=<pass>.<member>:<value>,... (for experiments, see RuntimeOptions::uniforms),
+// --save-at=<frame>: after that frame write display.bin, trained.ckpt and schedule.txt to
 // <files>/out (and with --save-results every image and ray-batch buffer, as the replayer does).
 #include "ncr_runtime.h"
 
@@ -408,6 +412,7 @@ public:
     ~Presenter()
     {
         vkDeviceWaitIdle(mDev.device);
+        if (mPendingCb != VK_NULL_HANDLE) vkFreeCommandBuffers(mDev.device, mDev.pool, 1, &mPendingCb);
         vkDestroyFence(mDev.device, mFence, nullptr);
         for (VkSemaphore s : mPresentable) vkDestroySemaphore(mDev.device, s, nullptr);
         vkDestroySemaphore(mDev.device, mAcquired, nullptr);
@@ -419,9 +424,25 @@ public:
     uint32_t width() const { return mWidth; }
     uint32_t height() const { return mHeight; }
 
-    /// Shows the frame. False when the swapchain has to be made anew.
-    bool present(const Display& display)
+    /// Waits for the display pass that present() submitted without a wait, if any: afterwards the host can
+    /// read the display's pixels.
+    void finish()
     {
+        if (mPendingCb == VK_NULL_HANDLE) return;
+        const int64_t waitStart = Timeline::now();
+        VK_CHECK(vkWaitForFences(mDev.device, 1, &mFence, VK_TRUE, UINT64_MAX));
+        if (Timeline* t = recording()) t->cbDone(mPendingCb, waitStart, Timeline::now());
+        VK_CHECK(vkResetFences(mDev.device, 1, &mFence));
+        vkFreeCommandBuffers(mDev.device, mDev.pool, 1, &mPendingCb);
+        mPendingCb = VK_NULL_HANDLE;
+    }
+
+    /// Shows the frame. False when the swapchain has to be made anew.
+    /// `wait`: until the GPU has written the image, before it is handed to the system. Without, the hand-over
+    /// waits on the GPU's side (the present's semaphore) and the host goes on at once; finish() waits later.
+    bool present(const Display& display, bool wait = true)
+    {
+        finish();
         uint32_t index = 0;
         const int64_t acquireStart = Timeline::now();
         VkResult result = vkAcquireNextImageKHR(mDev.device, mSwapchain, UINT64_MAX, mAcquired, VK_NULL_HANDLE, &index);
@@ -466,14 +487,9 @@ public:
         const int64_t submitStart = Timeline::now();
         VK_CHECK(vkQueueSubmit(mDev.queue, 1, &submit, mFence));
         const int64_t submitEnd = Timeline::now();
-        VK_CHECK(vkWaitForFences(mDev.device, 1, &mFence, VK_TRUE, UINT64_MAX));
-        if (Timeline* t = recording())
-        {
-            t->cbSubmitted(cb, submitStart, submitEnd, false);
-            t->cbDone(cb, submitEnd, Timeline::now());
-        }
-        VK_CHECK(vkResetFences(mDev.device, 1, &mFence));
-        vkFreeCommandBuffers(mDev.device, mDev.pool, 1, &cb);
+        if (Timeline* t = recording()) t->cbSubmitted(cb, submitStart, submitEnd, !wait);
+        mPendingCb = cb;
+        if (wait) finish();
 
         VkPresentInfoKHR info = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         info.waitSemaphoreCount = 1;
@@ -500,6 +516,7 @@ private:
     VkSemaphore mAcquired = VK_NULL_HANDLE;
     std::vector<VkSemaphore> mPresentable;
     VkFence mFence = VK_NULL_HANDLE;
+    VkCommandBuffer mPendingCb = VK_NULL_HANDLE;   // the display pass of the last present(), if it was not waited for
 };
 
 // ------------------------------------------------------------------------------------------------
@@ -574,6 +591,48 @@ void flyCamera(CameraPose& pose, const CameraMove& move, double distance)
     }
 }
 
+/// --camera-sway: a moving camera without a thumb on the screen, the same one in every run. From frame `first` on, for
+/// `count` frames, the camera swings about the view the run starts from at constant speed: up to `yaw` degrees to either side,
+/// `right` and `forward` units along its own axes, there and back in `period` seconds. Its place follows from the time
+/// alone, so it does not drift; afterwards it stays where it is.
+struct CameraSway
+{
+    double yaw = 0.0, right = 0.0, forward = 0.0, period = 0.0;
+    uint32_t first = 1, count = 0xffffffffu;
+
+    bool moves(uint32_t frame) const { return period > 0.0 && frame >= first && frame - first < count; }
+
+    void parse(const std::string& text)
+    {
+        std::vector<double> v;
+        std::istringstream parts(text);
+        std::string part;
+        while (std::getline(parts, part, ',')) v.push_back(std::stod(part));
+        if (v.size() < 4 || v.size() > 6 || v[3] <= 0.0) fail("--camera-sway=<yaw>,<right>,<forward>,<period>[,<first frame>[,<frames>]], not " + text);
+        yaw = v[0];
+        right = v[1];
+        forward = v[2];
+        period = v[3];
+        if (v.size() > 4) first = (uint32_t)v[4];
+        if (v.size() > 5) count = (uint32_t)v[5];
+    }
+
+    CameraPose at(CameraPose pose, double seconds) const
+    {
+        // A triangle wave from 0: 1 after a quarter period, -1 after three quarters.
+        const double t = seconds / period, phase = t - std::floor(t + 0.25);
+        const double s = phase < 0.25 ? 4.0 * phase : 2.0 - 4.0 * phase;
+        CameraMove turn, side, ahead;
+        turn.yaw = s * yaw * 3.14159265358979 / 180.0;
+        side.stickX = 1.0;
+        ahead.stickY = -1.0;
+        flyCamera(pose, turn, 0.0);
+        flyCamera(pose, side, s * right);
+        flyCamera(pose, ahead, s * forward);
+        return pose;
+    }
+};
+
 // ------------------------------------------------------------------------------------------------
 // The render thread.
 void saveResults(Runtime& runtime, const Display& display, bool bgra, const std::string& dir, bool everything)
@@ -619,6 +678,7 @@ struct App
     std::string model = "bake";
     std::string message;       // the outcome of the last command, for the panel
     uint32_t moveSpeed = 1;    // index into kMoveSpeeds
+    CameraSway sway;           // --camera-sway
     std::unique_ptr<Timeline> timeline;   // --timeline: what the CPU, the GPU and the NPU do in some frames
 
     std::string arg(const char* name, const std::string& fallback) const
@@ -738,16 +798,45 @@ void runScene(App& app, const SceneEntry& scene)
         app.timeline->info("settings", settings);
     }
     const CameraPose bakedCamera = runtime.camera();
+    CameraPose startCamera = bakedCamera;
+    if (app.args.count("camera"))
+    {
+        std::istringstream parts(app.arg("camera", ""));
+        std::string part;
+        std::vector<float> v;
+        while (std::getline(parts, part, ',')) v.push_back(std::stof(part));
+        if (v.size() != 6) fail("--camera=<position x,y,z>,<target x,y,z>");
+        for (int i = 0; i < 3; i++)
+        {
+            startCamera.position[i] = v[i];
+            startCamera.target[i] = v[3 + i];
+        }
+        runtime.setCamera(startCamera);
+    }
     // The scene's camera speed on the desktop (Scene::getCameraSpeed; bakes before it was recorded
     // have none: Falcor's default).
     const double cameraSpeed = runtime.bakeValue("cameraSpeed", 1.0);
 
-    std::unique_ptr<Display> display;
-    bool displayBgra = false;   // the channel order the Display pass writes, the swapchain's
+    // The Display pass, one for each image the runtime's picture can be in (Settings::earlyNextFrame gives
+    // the picture a second instance, and a frame writes the one of its parity).
+    std::map<const Texture*, std::unique_ptr<Display>> displays;
+    const Display* display = nullptr;   // of the last frame shown
+    // Leaving the scene: what the last frame left on the GPU (Settings::frameOverlap) is done before the
+    // Display passes above and the runtime go. Declared after them, so it runs first.
+    struct IdleAtExit
+    {
+        VkDevice device;
+        ~IdleAtExit() { vkDeviceWaitIdle(device); }
+    } idleAtExit{app.dev.device};
+    bool displayBgra = false;           // the channel order the Display pass writes, the swapchain's
     double msSum = 0.0, presentSum = 0.0, shownMs = 0.0;
+    auto lastLog = std::chrono::steady_clock::now();
+    auto lastLoop = lastLog;
     uint32_t msCount = 0;
     auto lastFrame = std::chrono::steady_clock::now();
     bool firstFrame = true;
+    uint32_t inputFrame = 0;     // the frame the last input was for
+    double swaySeconds = 0.0;    // how long --camera-sway has moved the camera
 
     for (;;)
     {
@@ -779,10 +868,12 @@ void runScene(App& app, const SceneEntry& scene)
         }
         if (app.presenter && (app.presenter->width() != runtime.width() || app.presenter->height() != runtime.height())) app.presenter.reset();
         if (!app.presenter) app.presenter = std::make_unique<Presenter>(app.dev, window, runtime.width(), runtime.height());
-        if (!display || app.presenter->bgra() != displayBgra)
+        if (app.presenter->bgra() != displayBgra)
         {
-            display.reset();
-            display = std::make_unique<Display>(app.dev, app.options.shaderDir, runtime.outputImage(), app.presenter->bgra());
+            runtime.finishFrame();   // nothing of the old passes on the GPU
+            app.presenter->finish();
+            displays.clear();
+            display = nullptr;
             displayBgra = app.presenter->bgra();
         }
 
@@ -869,29 +960,46 @@ void runScene(App& app, const SceneEntry& scene)
         // The animation follows the clock; a long gap (loading, the background) is not played back.
         // Falcor clamps its camera's step to 0.1 s, which at the phone's frame times would slow the
         // camera down: 0.5 s here.
-        const auto now = std::chrono::steady_clock::now();
-        double seconds = firstFrame ? 0.0 : std::min(std::chrono::duration<double>(now - lastFrame).count(), 0.5);
-        if (app.fixedStep >= 0.0 && !firstFrame) seconds = app.fixedStep;
-        lastFrame = now;
-        firstFrame = false;
-
-        // The camera moves while it does not follow its path (the page turns the path off when the
-        // picture is touched).
-        const bool freeCamera = !runtime.animated() || !runtime.settings().cameraAnimated;
-        if (freeCamera && move.any())
-        {
-            CameraPose pose = runtime.camera();
-            flyCamera(pose, move, cameraSpeed * kMoveSpeeds[app.moveSpeed] * seconds);
-            runtime.setCamera(pose);
-        }
+        // A frame's time step and camera. The runtime asks for the next frame's from inside a frame when it
+        // starts that frame early (Settings::earlyNextFrame); otherwise the loop does, here.
+        const std::function<double()> stepInput = [&]() {
+            const auto now = std::chrono::steady_clock::now();
+            double seconds = firstFrame ? 0.0 : std::min(std::chrono::duration<double>(now - lastFrame).count(), 0.5);
+            if (app.fixedStep >= 0.0 && !firstFrame) seconds = app.fixedStep;
+            lastFrame = now;
+            firstFrame = false;
+            if (app.sway.moves(++inputFrame))
+            {
+                swaySeconds += seconds;
+                runtime.setCamera(app.sway.at(startCamera, swaySeconds));
+                return seconds;
+            }
+            // The camera moves while it does not follow its path (the page turns the path off when the
+            // picture is touched).
+            const bool freeCamera = !runtime.animated() || !runtime.settings().cameraAnimated;
+            if (freeCamera && move.any())
+            {
+                CameraPose pose = runtime.camera();
+                flyCamera(pose, move, cameraSpeed * kMoveSpeeds[app.moveSpeed] * seconds);
+                runtime.setCamera(pose);
+            }
+            return seconds;
+        };
+        const double seconds = runtime.nextFrameStarted() ? 0.0 : stepInput();
         if (Timeline* t = recording()) t->host(Timeline::kCpu, "app", "panel input, camera", inputStart, Timeline::now());
 
         // The frame's last passes are not waited for (Settings::fewerSubmits): the display pass, submitted
         // to the same queue, runs after them, and present() waits for that.
-        runtime.frame(seconds, true);
+        // The frame whose results are saved starts no next frame: the saved state is that frame's.
+        runtime.frame(seconds, true, runtime.framesDone() + 1 == app.saveAt ? std::function<double()>() : stepInput);
+        std::unique_ptr<Display>& shown = displays[&runtime.outputImage()];
+        if (!shown) shown = std::make_unique<Display>(app.dev, app.options.shaderDir, runtime.outputImage(), app.presenter->bgra());
+        display = shown.get();
         const auto t0 = std::chrono::steady_clock::now();
-        if (!app.presenter->present(*display)) app.presenter.reset();   // made anew in the next iteration
-        runtime.finishFrame();
+        // With Settings::frameOverlap neither waits: the next frame starts while the GPU finishes this one.
+        const bool carried = runtime.tailCarried();
+        if (!app.presenter->present(*display, !carried)) app.presenter.reset();   // made anew in the next iteration
+        if (!carried || !app.presenter) runtime.finishFrame();
         const double presentMs = msSince(t0);
         if (runtime.settings().mode == RenderMode::Idle) std::this_thread::sleep_for(std::chrono::milliseconds(30));
         const int64_t panelStart = Timeline::now();
@@ -899,7 +1007,12 @@ void runScene(App& app, const SceneEntry& scene)
         msSum += runtime.lastFrameMs();
         presentSum += presentMs;
         msCount++;
-        shownMs = shownMs == 0.0 ? runtime.lastFrameMs() + presentMs : shownMs * 0.8 + (runtime.lastFrameMs() + presentMs) * 0.2;
+        // What the panel shows as the frame time is the loop's wall time: with frames that overlap, the waits
+        // inside a frame no longer add up to it.
+        const auto loopNow = std::chrono::steady_clock::now();
+        const double loopMs = shownMs == 0.0 ? runtime.lastFrameMs() + presentMs : std::min(std::chrono::duration<double, std::milli>(loopNow - lastLoop).count(), 1000.0);
+        lastLoop = loopNow;
+        shownMs = shownMs == 0.0 ? loopMs : shownMs * 0.8 + loopMs * 0.2;
         const uint32_t frame = runtime.framesDone();
         static const char* const kModes[] = {"idle", "render", "training", "training + render"};
         const RenderMode mode = runtime.settings().mode;
@@ -951,14 +1064,23 @@ void runScene(App& app, const SceneEntry& scene)
 
         if (frame == 1 || frame % app.logEvery == 0)
         {
-            std::printf("frame %u: %.1f ms (%.1f ms on average over %u frames), present %.1f ms; track sample %u, events 0x%x, heat %.3f\n", frame,
-                        runtime.lastFrameMs(), msSum / msCount, msCount, presentSum / msCount, runtime.trackSample(), runtime.lastEvents(), schedule.heat);
+            // The wall time of a frame, loop to loop: the only measure that holds when frames overlap.
+            const auto logNow = std::chrono::steady_clock::now();
+            const double wallMs = std::chrono::duration<double, std::milli>(logNow - lastLog).count() / std::max(msCount, 1u);
+            lastLog = logNow;
+            const CameraPose view = runtime.camera();
+            std::printf("frame %u: %.1f ms (%.1f ms on average over %u frames), present %.1f ms, wall %.1f ms; track sample %u, events 0x%x, heat %.3f, "
+                        "%u glossy pixels, camera %.4f,%.4f,%.4f,%.4f,%.4f,%.4f\n", frame,
+                        runtime.lastFrameMs(), msSum / msCount, msCount, presentSum / msCount, wallMs, runtime.trackSample(), runtime.lastEvents(), schedule.heat,
+                        runtime.glossyPixels(), view.position[0], view.position[1], view.position[2], view.target[0], view.target[1], view.target[2]);
             for (const auto& [what, ms] : runtime.lastTimings()) std::printf("  %8.1f ms  %s\n", ms, what.c_str());
             msSum = presentSum = 0.0;
             msCount = 0;
         }
         if (frame == app.saveAt)
         {
+            runtime.finishFrame();   // the results are read on the host
+            if (app.presenter) app.presenter->finish();
             runtime.printSummary();
             saveResults(runtime, *display, displayBgra, app.filesDir + "/out", app.saveEverything);
         }
@@ -991,6 +1113,8 @@ void renderLoop(const std::string& filesDir, NativeResourceManager* resources, c
     app.saveAt = (uint32_t)std::stoul(app.arg("save-at", "0"));
     app.saveEverything = app.args.count("save-results") != 0;
     app.fixedStep = std::stod(app.arg("dt", "-1"));
+    if (app.args.count("camera-sway")) app.sway.parse(app.arg("camera-sway", ""));
+    if (app.args.count("uniform")) app.options.addUniforms(app.arg("uniform", ""));
     app.model = app.arg("model", "bake");
 
     setStatus("creating the Vulkan device");
