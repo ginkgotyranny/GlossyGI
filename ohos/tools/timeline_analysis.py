@@ -4,9 +4,17 @@ three lanes on one clock (ms from the frame's start), and over all frames the me
 run and CPU activity, and the split of the frame's wall time into GPU/NPU work, CPU-only work and time in
 which nothing works.
 
-The GPU's timestamps are mapped onto the host clock per frame: a command buffer cannot start before its
-vkQueueSubmit began, nor end after the host saw its fence signalled; the offset is the middle of the window
-those bounds leave (its width is reported).
+The GPU's timestamps are mapped onto the host clock with one line for the whole recording (an offset and a
+drift): a command buffer cannot start before its vkQueueSubmit began, nor end after the host saw its fence
+signalled, and the line is the middle of the window all those bounds leave (its width is reported, 0.3 ms as a
+rule). Aligned frame by frame, as it was until 2026-12-11 and still is where no line fits, the window of a frame
+is 1 to 1.5 ms when frames overlap, since the queue is never empty then and few submits start at once; its
+middle put the GPU's work 0.55 ms too early on the Maleoon 955 and 0.2 ms on the 935.
+
+A command buffer need not be done in the frame it was submitted in (the runtime's frame overlap): the file
+lists it in the frame the host closed it in, with the runtime's frame its passes belong to ("owner"). The
+GPU's segments are therefore put on the host clock first and then cut at the frames' boundaries: a frame's
+events are what ran inside it, whoever's passes they are ("rel": -1 the frame before's, +1 the next one's).
 
     python ohos/tools/timeline_analysis.py <timeline.json> [more.json ...]     # prints the summary
 """
@@ -116,8 +124,9 @@ def cpu_states(events, wall):
 
 
 def phase_of_segments(segments):
-    """Assigns each GPU segment (time order) a phase key by the marker sequence."""
-    order = sorted(range(len(segments)), key=lambda i: segments[i]["a"])
+    """Assigns each GPU segment (time order) a phase key by the marker sequence. `segments`: one frame's passes
+    (by the runtime's count), wherever on the clock they ran."""
+    order = sorted(range(len(segments)), key=lambda i: segments[i]["t"])
     current = PHASES[0][0]
     seen = set()
     for i in order:
@@ -136,31 +145,92 @@ def phase_of_segments(segments):
         s["phase"] = current
 
 
+def clock_line(raw, period):
+    """The offset host - GPU (ns) as a function of the GPU's time, from the bounds of every command buffer of the
+    recording, and the width of the window they leave; None where no line satisfies them all."""
+    low, high = [], []
+    for fr in raw:
+        for c in fr["cbs"]:
+            if c["ticks"] and all(t > 0 for t in c["ticks"]):
+                a, b = c["ticks"][0] * period, c["ticks"][-1] * period
+                low.append((a, c["submit"][0] - a))
+                high.append((b, c["done"] - b))
+    if len(low) < 2:
+        return None
+    t0, base = low[0]
+    low = [(t - t0, v - base) for t, v in low]
+    high = [(t - t0, v - base) for t, v in high]
+
+    def window(drift):
+        return max(v - drift * t for t, v in low), min(v - drift * t for t, v in high)
+
+    # The window's width is concave in the drift.
+    a, b = -2e-4, 2e-4
+    for _ in range(60):
+        m1, m2 = a + (b - a) / 3, b - (b - a) / 3
+        w1, w2 = window(m1), window(m2)
+        if w1[1] - w1[0] < w2[1] - w2[0]:
+            a = m1
+        else:
+            b = m2
+    drift = (a + b) / 2
+    lo, hi = window(drift)
+    if hi < lo:
+        return None
+    mid = base + (lo + hi) / 2
+    return (lambda t: mid + drift * (t - t0)), hi - lo
+
+
 def load(path):
     d = json.load(open(path, encoding="utf-8"))
     period = d["timestampPeriod"]
-    frames = []
-    for fr in d["frames"]:
-        t0 = fr["t0"]
-        wall = (fr["t1"] - t0) / 1e6
+    raw = d["frames"]
+    line = clock_line(raw, period)
+    d["clock"] = "line" if line else "frame"
+    # Every GPU segment on the host clock (ns), with the frame its passes belong to.
+    segments, windows = [], []
+    for fi, fr in enumerate(raw):
         cbs = [c for c in fr["cbs"] if c["ticks"] and all(t > 0 for t in c["ticks"])]
         lo = max((c["submit"][0] - c["ticks"][0] * period for c in cbs), default=0.0)
         hi = min((c["done"] - c["ticks"][-1] * period for c in cbs), default=0.0)
-        offset = (lo + hi) / 2 if lo <= hi else hi
+        middle = (lo + hi) / 2 if lo <= hi else hi
+        offset = line[0] if line else lambda t: middle
+        windows.append((line[1], True, len(cbs)) if line else (hi - lo, lo <= hi, len(cbs)))
+        own = fr.get("owner", fi)   # files from before the frame overlap have none: the window is the frame
+        for ci, c in enumerate(cbs):
+            ticks = c["ticks"]
+            owner = c.get("owner", own)
+            for i, n in enumerate(c["names"]):
+                a, b = ticks[i] * period, ticks[i + 1] * period
+                a, b = a + offset(a), b + offset(b)
+                segments.append({"name": n, "t": a, "t1": max(a, b), "cb": fi * 1000 + ci, "async": c["async"], "owner": owner})
+    by_owner = defaultdict(list)
+    for sgm in segments:
+        by_owner[sgm["owner"]].append(sgm)
+    for group in by_owner.values():
+        phase_of_segments(group)
+    # Kept for a view by the frame a pass belongs to rather than by the loop iteration it ran in
+    # (timeline_chart.py's flowchart): the segments on the host clock and each window's frame.
+    d["segments"] = segments
+    d["owners"] = [fr.get("owner", fi) for fi, fr in enumerate(raw)]
+    frames = []
+    for fi, fr in enumerate(raw):
+        t0, t1 = fr["t0"], fr["t1"]
+        wall = (t1 - t0) / 1e6
         events = []
         for lane, kind, name, a, b in fr["host"]:
             events.append({"lane": "cpu" if lane == 0 else "npu", "kind": kind, "name": name, "a": (a - t0) / 1e6, "b": (b - t0) / 1e6})
-        segments = []
-        for ci, c in enumerate(cbs):
-            ticks = c["ticks"]
-            for i, n in enumerate(c["names"]):
-                a = (ticks[i] * period + offset - t0) / 1e6
-                b = (ticks[i + 1] * period + offset - t0) / 1e6
-                segments.append({"lane": "gpu", "kind": "pass", "name": n, "a": a, "b": max(a, b), "cb": ci, "async": c["async"]})
-        phase_of_segments(segments)
-        events += segments
-        frames.append({"index": fr["index"], "wall": wall, "events": events, "window_us": (hi - lo) / 1e3, "aligned": lo <= hi,
-                       "overflow": fr["overflow"], "cbs": len(cbs)})
+        own = fr.get("owner", fi)
+        for sgm in segments:
+            a, b = max(sgm["t"], t0), min(sgm["t1"], t1)
+            if b <= a and not (sgm["t"] == sgm["t1"] and t0 <= sgm["t"] < t1):
+                continue
+            rel = max(-1, min(1, sgm["owner"] - own))
+            events.append({"lane": "gpu", "kind": "pass", "name": sgm["name"], "a": (a - t0) / 1e6, "b": (b - t0) / 1e6, "cb": sgm["cb"],
+                           "async": sgm["async"], "phase": sgm["phase"], "rel": rel, "starts": t0 <= sgm["t"] < t1})
+        width, aligned, count = windows[fi]
+        frames.append({"index": fr["index"], "wall": wall, "events": events, "window_us": width / 1e3, "aligned": aligned,
+                       "overflow": fr["overflow"], "cbs": count})
     return d, frames
 
 
@@ -197,7 +267,7 @@ def frame_metrics(f):
     for e in ev:
         if e["lane"] == "gpu":
             passes[e["name"]] += e["b"] - e["a"]
-            counts[e["name"]] += 1
+            counts[e["name"]] += 1 if e.get("starts", True) else 0   # a pass cut by the frame's boundary is counted where it starts
             phase_gpu[e["phase"]] += e["b"] - e["a"]
     m["passes"], m["pass_counts"], m["phase_gpu"] = dict(passes), dict(counts), dict(phase_gpu)
     npu_items = defaultdict(float)
@@ -235,7 +305,7 @@ def main():
         info = d.get("info", {})
         print(f"== {path}: {info.get('scene')} {info.get('variant')} {info.get('size')} on {d['device']}, {len(frames)} frames")
         widths = sorted(f["window_us"] for f in frames)
-        print(f"   GPU clock window: median {statistics.median(widths):.0f} us, max {widths[-1]:.0f} us; misaligned frames {sum(1 for f in frames if not f['aligned'])}")
+        print(f"   GPU clock aligned {'with one line' if d['clock'] == 'line' else 'frame by frame'}, window: median {statistics.median(widths):.0f} us, max {widths[-1]:.0f} us; misaligned frames {sum(1 for f in frames if not f['aligned'])}")
         for k, v in med.items():
             print(f"   {k:16s} {v:8.2f} ms (median)")
         print("   CPU by kind (median ms):", {k: round(v, 2) for k, v in sorted(medians(metrics, 'cpu_kinds').items(), key=lambda kv: -kv[1])})

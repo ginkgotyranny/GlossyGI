@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>NCR 手机帧时序</title>
-<meta name="claude:search" content="NCR 神经辐射缓存在手机（Maleoon GPU 与 NPU）上运行时一帧的实测时序：CPU、GPU、NPU 三条时间线画在同一时间轴上，像逻辑分析仪的多通道波形；开头是几次录制（改动前后、锁频）的对比表，下面是按步骤的泳道流程图、60 帧的耗时分解柱状图、逐 pass 耗时表和优化建议。白底钢灰色带，蓝、橙、青三色分别代表 GPU、NPU、CPU，红色只标卡顿。">
+<meta name="claude:search" content="NCR 神经辐射缓存在手机（Maleoon GPU 与 NPU）上运行时一帧的实测时序：CPU、GPU、NPU 三条时间线画在同一时间轴上，像逻辑分析仪的多通道波形；开头是几次录制（两台手机、改动前后、锁频）的对比表，下面是逐个 pass 标出耗时的泳道流程图、每帧的耗时分解柱状图、逐 pass 耗时表和优化建议。白底钢灰色带，蓝、橙、青三色分别代表 GPU、NPU、CPU，红色只标卡顿。">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@600&family=Inter:wght@400;600&display=swap" rel="stylesheet">
@@ -12,10 +12,10 @@
 /* VOICE work: a measured performance capture, read by the engineers who will optimise this frame
    IDEA a logic-analyser capture: three channels (CPU, GPU, NPU) on one time base, with the protocol decoded above them
    PICTURE the three-channel trace of one measured frame, full width; then the same frame as a swimlane flowchart
-   COLOUR white ground, steel bands, black ink; GPU blue, NPU orange, CPU teal; alarm red only on stalls
+   COLOUR white ground, steel bands, black ink; GPU blue, NPU orange, CPU teal; alarm red only on what slows a frame down: a stall, the pass a moving camera makes slow
    TYPE Inter Tight 600 for titles and figures, Inter for text, the system's CJK face for Chinese
    LAYOUT title, figures and the frame-budget bar across the top; the trace full width; flowchart beside the per-frame chart and findings; tables last */
-:root{color-scheme:light dark;--bg:light-dark(#ffffff,#16191c);--ink:light-dark(#121518,#eceff1);--mute:light-dark(#545f69,#9ca7af);--panel:light-dark(#f1f4f6,#1d2226);--steel:light-dark(#d5dbe0,#262c31);--line:light-dark(#c2c9cf,#3c454c);--gpu:light-dark(#257de0,#338ced);--npu:light-dark(#f47230,#e76624);--cpu:light-dark(#00b894,#00a888);--cpu2:light-dark(#a6e6d6,#1b5a4d);--gput:light-dark(#e3effc,#172a3f);--nput:light-dark(#fdeadf,#3a2416);--cput:light-dark(#dff6f0,#123a32);--wait:light-dark(#e6ebef,#2a3237);--idle:light-dark(#b7bfc6,#4a535a);--alarm:#e8251a}
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#16191c);--ink:light-dark(#121518,#eceff1);--mute:light-dark(#545f69,#9ca7af);--panel:light-dark(#f1f4f6,#1d2226);--steel:light-dark(#d5dbe0,#262c31);--line:light-dark(#c2c9cf,#3c454c);--gpu:light-dark(#257de0,#338ced);--gpu2:light-dark(#9cc4f2,#1e4f86);--npu:light-dark(#f47230,#e76624);--cpu:light-dark(#00b894,#00a888);--cpu2:light-dark(#a6e6d6,#1b5a4d);--gput:light-dark(#e3effc,#172a3f);--nput:light-dark(#fdeadf,#3a2416);--cput:light-dark(#dff6f0,#123a32);--wait:light-dark(#e6ebef,#2a3237);--idle:light-dark(#b7bfc6,#4a535a);--alarm:#e8251a;--alarmt:light-dark(#d81f14,#ff7468)}
 :root[data-theme=light]{color-scheme:light}
 :root[data-theme=dark]{color-scheme:dark}
 *{box-sizing:border-box;min-width:0}
@@ -47,7 +47,14 @@ p{margin:0 0 10px;max-width:72ch}
 .fig>svg{position:absolute;inset:0;width:100%;height:100%}
 svg text{font-family:Inter,"PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif}
 .scroll{overflow-x:auto}
-#flow{display:block;width:100%;min-width:760px;max-width:1100px;height:auto}
+a{color:inherit;text-underline-offset:3px}
+.moves{min-width:760px;margin:4px 0 0}
+.moves tr:not(.first):not(:last-child) td{border-bottom-color:transparent}
+.moves tbody tr.first td{border-top:1px solid var(--line)}
+.moves tbody tr td{border-bottom:0}
+#moveText p{max-width:80ch}
+#flow,#flowMove{display:block;width:100%;min-width:800px;max-width:1140px;height:auto}
+#flow{min-width:860px;max-width:1190px}
 .cap{font-size:14px;color:var(--mute);margin-top:8px;max-width:80ch}
 .cols{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,1fr);gap:clamp(20px,3vw,44px);align-items:start}
 ol.find{margin:0;padding-left:1.3em}
@@ -66,6 +73,7 @@ th{font-weight:600;color:var(--mute);font-size:13px}
 td.n,th.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 td code{font-size:13px;overflow-wrap:anywhere}
 .bar{height:8px;border-radius:2px;background:var(--gpu);margin-top:4px}
+.wide{min-width:1060px}.wide td:first-child{min-width:11em}
 .tables{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:28px}
 #tip{position:fixed;z-index:9;pointer-events:none;max-width:340px;padding:8px 10px;border-radius:6px;background:var(--ink);color:var(--bg);font-size:13px;line-height:1.4;opacity:0;transition:opacity .1s}
 @media (prefers-reduced-motion:reduce){#tip{transition:none}}
@@ -77,6 +85,7 @@ td code{font-size:13px;overflow-wrap:anywhere}
 <header class="band top"><div class="wrap">
   <h1 id="title">一帧里 GPU 与 NPU 只有很短的并行</h1>
   <p class="sub" id="what"></p>
+  <p class="sub" id="moveLink" hidden></p>
   <div class="figs" id="figs"></div>
   <div class="budget" id="budget" role="img" aria-label="一帧墙钟时间的分解"></div>
   <div class="legend" id="budgetLegend"></div>
@@ -98,15 +107,34 @@ td code{font-size:13px;overflow-wrap:anywhere}
     <span><i class="key" style="background:var(--cpu)"></i>CPU 在干活</span>
     <span><i class="key" style="background:var(--wait);outline:1px solid var(--line)"></i>CPU 在等（fence 或 RunSync）</span>
     <span><i class="key" style="background:var(--gpu)"></i>GPU pass</span>
+    <span id="relKey" hidden><i class="key" style="background:var(--gpu2)"></i>GPU 上别的帧的 pass（上一帧的收尾、下一帧的开头）</span>
     <span><i class="key" style="background:var(--npu)"></i>NPU 运行（RunSync）</span>
     <span id="stallKey"><i class="key" style="background:none;outline:2px solid var(--alarm)"></i>驱动卡顿</span>
   </div>
 </div></section>
 
 <section class="band alt"><div class="wrap">
-  <h2>流程图：一帧按顺序做什么，在哪个单元上</h2>
+  <h2>流程图：一帧的每个 pass，在哪个单元上，各花多少时间</h2>
   <p class="cap" style="margin-top:0" id="flowCap"></p>
-  <div class="scroll"><svg id="flow" role="img" aria-label="一帧的泳道流程图：CPU、GPU、NPU 三列，按执行顺序向下，虚线框是同时运行的步骤"></svg></div>
+  <div class="legend" id="flowLegend" style="margin:0 0 10px"></div>
+  <div class="scroll"><svg id="flow" role="img" aria-label="一帧的泳道流程图：CPU、GPU、NPU 三列，按执行顺序向下；GPU 一列逐个列出这一帧的 pass 和每个 pass 的平均耗时"></svg></div>
+</div></section>
+
+<section class="band" id="moveBand" hidden><div class="wrap">
+  <h2 id="moveTitle"></h2>
+  <div id="moveText"></div>
+  <div class="seg" id="moveSel" role="group" aria-label="选择视角"></div>
+  <div class="fig" id="mv" style="height:200px;min-height:200px"><svg id="mvsvg" role="img" aria-label="相机静止、移动、再停下时每一帧的耗时，其中 ClusterSpatialReuse 单独标出"></svg></div>
+  <div class="legend">
+    <span><i class="key" style="background:var(--alarm)"></i>ClusterSpatialReuse</span>
+    <span><i class="key" style="background:var(--gpu)"></i>ConeTraceScreen</span>
+    <span><i class="key" style="background:var(--gpu2)"></i>一帧里其余的时间</span>
+  </div>
+  <p class="cap" id="mvCap"></p>
+  <h3 style="margin-top:22px">相机移动时的流程图</h3>
+  <p class="cap" style="margin-top:0" id="moveCap"></p>
+  <div class="legend" id="moveLegend" style="margin:0 0 10px"></div>
+  <div class="scroll"><svg id="flowMove" role="img" aria-label="相机移动时一帧的泳道流程图，逐个列出 pass 的耗时，旁边是相机静止时的耗时"></svg></div>
 </div></section>
 
 <section class="band"><div class="wrap cols">
@@ -142,6 +170,7 @@ td code{font-size:13px;overflow-wrap:anywhere}
 {
 const RUNS = /*DATA*/null;
 const META = /*META*/null || {};
+const MOVES = /*MOVES*/null || [];
 const R = RUNS[0];
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -158,8 +187,11 @@ const textW = (t, px) => { let w = 0; for (const ch of t) w += ch.charCodeAt(0) 
 // ---- Header: finding, setting, figures, budget bar.
 const info = R.info;
 const gi = info.diffuseGI === 'baked table' ? '漫反射来自烘焙表，镜面来自网络' : '漫反射、镜面都来自网络';
-$('title').textContent = `平均一帧 ${f1(W0.mean)} ms，GPU 只忙 ${f1(S.gpu)} ms：另有 ${f1(S.cpu_only + S.idle)} ms 只有 CPU 在干活或三者都在等`;
-$('what').textContent = `${info.scene || ''}（${info.variant || ''}，${gi}，${info.size || ''}，在线训练，训练批 ${info.trainBatch || '?'} 样本）· ${R.device} · 第 ${R.first}–${R.first + R.frames - 1} 帧，共 ${R.frames} 帧 · 数字为每帧平均，帧时间为中位数${META.what ? ' · ' + META.what : ''}`;
+const GPU_BOUND = S.gpu >= 0.95 * W0.mean;   // the GPU has work through the whole frame
+$('title').textContent = GPU_BOUND ? `平均一帧 ${f1(W0.mean)} ms，其中 ${f1(S.gpu)} ms GPU 都在干活：帧时间现在就是 GPU 的时间` :
+  S.npu - S.gpu_npu > S.cpu_only + S.idle ? `平均一帧 ${f1(W0.mean)} ms，GPU 忙 ${f1(S.gpu)} ms；另\u2060有 ${f1(S.npu - S.gpu_npu)} ms 只有 NPU 在忙，GPU 在等它` :
+  `平均一帧 ${f1(W0.mean)} ms，GPU 只忙 ${f1(S.gpu)} ms：另有 ${f1(S.cpu_only + S.idle)} ms 只有 CPU 在干活或三者都在等`;
+$('what').textContent = `${info.scene || ''}（${info.variant || ''}，${gi}，${info.size || ''}，在线训练，训练批 ${info.trainBatch || '?'} 样本）· ${(META.phones || {}).now ? META.phones.now + '，' : ''}${R.device} · 第 ${R.first}–${R.first + R.frames - 1} 帧，共 ${R.frames} 帧 · 数字为每帧平均，帧时间为中位数${META.what ? ' · ' + META.what : ''}`;
 const figs = [
   [f1(W0.median) + ' ms', `帧时间中位数（p10–p90：${f1(W0.p10)}–${f1(W0.p90)} ms）`, 'var(--ink)'],
   [f1(S.gpu) + ' ms', `GPU 忙，占 ${pct(S.gpu, W0.mean)}`, 'var(--gpu)'],
@@ -190,8 +222,11 @@ document.addEventListener('pointermove', ev => {
 });
 
 // ---- The trace of one frame.
-const frameKeys = [['median', '中位帧'], ['calm', '没有驱动卡顿的帧'], ['fast', '最快的帧'], ['slow', '最慢的帧']].filter(([k]) => R.shown[k] && (k !== 'calm' || R.stall.frames > 0));
+if (MOVES.length) R.shown.moving = MOVES[0].moving.shown.median;
+const frameKeys = [['median', '中位帧'], ['calm', '没有驱动卡顿的帧'], ['fast', '最快的帧'], ['slow', '最慢的帧'], ['moving', `相机移动时${MOVES.length ? '，' + MOVES[0].label : ''}`]].filter(([k]) => R.shown[k] && (k !== 'calm' || R.stall.frames > 0));
 $('stallKey').hidden = R.stall.frames === 0;
+const OVERLAP = Object.values(R.shown).some(f => f.events.some(e => e[0] === 'g' && e[6]));   // frames overlap in this recording
+$('relKey').hidden = !OVERLAP;
 let cur = 'median';
 $('frames').innerHTML = frameKeys.map(([k, l]) => `<button type="button" data-k="${k}" aria-pressed="${k === cur}">${esc(l)}（${f1(R.shown[k].wall)} ms）</button>`).join('');
 $('frames').addEventListener('click', ev => {
@@ -217,7 +252,7 @@ function drawTL() {
   for (const [k, l, c] of [['c', 'CPU', 'var(--cpu)'], ['g', 'GPU', 'var(--gpu)'], ['n', 'NPU', 'var(--npu)']]) o += `<text x="${ml - 8}" y="${y[k] + lh / 2 + 5}" font-size="13" font-weight="600" text-anchor="end" fill="${c}">${l}</text>`;
   // Blocks.
   for (const e of fr.events) {
-    const [ln, kind, name, a, b, phase] = e;
+    const [ln, kind, name, a, b, phase, rel] = e;
     const x0 = X(a), w = Math.max(0.6, X(b) - X(a) - (ln === 'g' ? 0.5 : 0));
     let fill, label = '', cls = '', tipText;
     if (ln === 'c') {
@@ -231,20 +266,27 @@ function drawTL() {
       o += `<rect x="${x0}" y="${y.c}" width="${w}" height="${lh}" fill="${fill}" ${stall ? 'stroke="var(--alarm)" stroke-width="2"' : ''} data-tip="${esc(tipText)}"/>`;
     } else {
       const lane = ln === 'g' ? 'g' : 'n';
-      fill = ln === 'g' ? 'var(--gpu)' : 'var(--npu)';
-      tipText = `${ln === 'g' ? 'GPU' : 'NPU'} · ${name} · ${f1(b - a)} ms（${f1(a)}–${f1(b)}）${phase ? ' · ' + (phaseTitle[phase] || phase) : ''}`;
+      fill = ln === 'g' ? (rel ? 'var(--gpu2)' : 'var(--gpu)') : 'var(--npu)';
+      tipText = `${ln === 'g' ? 'GPU' : 'NPU'} · ${name} · ${f1(b - a)} ms（${f1(a)}–${f1(b)}）${phase ? ' · ' + (phaseTitle[phase] || phase) : ''}${rel < 0 ? ' · 上一帧的 pass' : rel > 0 ? ' · 下一帧的 pass，提前交给 GPU' : ''}`;
       label = ln === 'g' ? name.replace(' (beside the networks)', '').replace('grid lookups to tiles', '网格编码') : (kind === 'npu-train' ? '训练' : '推理') + name.replace(/^.*, tile (\d+) of (\d+)$/, ' $1/$2');
       o += `<rect x="${x0}" y="${y[lane]}" width="${w}" height="${lh}" fill="${fill}" data-tip="${esc(tipText)}"/>`;
     }
     if (label && textW(label, 11) + 8 < w) {
       const ty = ln === 'c' ? y.c : ln === 'g' ? y.g : y.n;
-      const ink = ln === 'c' && !(kind === 'wait-gpu' || kind === 'wait-npu') ? 'var(--bg)' : (ln === 'c' ? 'var(--ink)' : '#fff');
+      const ink = ln === 'c' && !(kind === 'wait-gpu' || kind === 'wait-npu') ? 'var(--bg)' : (ln === 'c' || (ln === 'g' && rel) ? 'var(--ink)' : '#fff');
       o += `<text x="${x0 + 4}" y="${ty + lh / 2 + 4}" font-size="11" fill="${cls === 'stall' ? 'var(--bg)' : ink}" pointer-events="none">${esc(label)}</text>`;
     }
   }
+  // Where the GPU has nothing to do for a while.
+  let busyTo = 0;
+  for (const [a, b] of intervals(fr.events, 'g')) {
+    const lab = `空着 ${f1(a - busyTo)} ms`;
+    if (a - busyTo >= 1 && textW(lab, 11) + 4 < X(a) - X(busyTo)) o += `<text x="${(X(busyTo) + X(a)) / 2}" y="${y.g + lh / 2 + 4}" font-size="11" text-anchor="middle" fill="var(--mute)">${lab}</text>`;
+    busyTo = Math.max(busyTo, b);
+  }
   // Phase brackets over the lanes, from the GPU passes of each phase.
   const spans = {};
-  for (const e of fr.events) if (e[0] === 'g' && e[5]) { const p = spans[e[5]] || (spans[e[5]] = [e[3], e[4]]); p[0] = Math.min(p[0], e[3]); p[1] = Math.max(p[1], e[4]); }
+  for (const e of fr.events) if (e[0] === 'g' && e[5] && !e[6]) { const p = spans[e[5]] || (spans[e[5]] = [e[3], e[4]]); p[0] = Math.min(p[0], e[3]); p[1] = Math.max(p[1], e[4]); }
   let lastEnd = -1e9;
   R.phases.forEach(([k, t], i) => {
     const p = spans[k]; if (!p) return;
@@ -273,21 +315,29 @@ const times = x => Number(x.toFixed(1)) + ' 次';
 const dlNow = passOf(R, DL);
 const PRIOR = META.prior || [];
 const before = RUNS.find(r => r.role === 'before'), beforeAgain = RUNS.find(r => r.role === 'beforeAgain'), pinned = RUNS.find(r => r.role === 'pinned'), again = RUNS.find(r => r.role === 'again');
+// The same flow on another phone, to set this one against.
+const PHONE = RUNS.find(r => r.role === 'phone'), phoneAgain = RUNS.find(r => r.role === 'phoneAgain'), phonePinned = RUNS.find(r => r.role === 'phonePinned');
+const THIS = (META.phones || {}).now || '这台手机', OTHER = (META.phones || {}).other || '另一台手机';
 const runLabel = r => r.label || ((r.info.scene || '') + ' ' + (r.info.variant || ''));
-const passName = n => n === GRID ? '网格编码' : n === 'grid gradients (lhs)' ? '网格梯度' : n.replace(' (beside the networks)', '');
+const PASS_CN = {[GRID]: '网格编码', 'grid gradients (lhs)': '网格梯度', 'optimizer (primary grid)': '主网格 Adam', 'optimizer (cluster grid)': '簇网格 Adam', 'training inputs and targets (lhs)': '训练输入与目标'};
+const passName = n => PASS_CN[n] || n.replace(' (beside the networks)', '');
 if (RUNS.length + PRIOR.length > 1) {
   $('cmpBand').hidden = false;
-  const order = {before: 0, beforeAgain: 1, now: 2, again: 3, pinned: 4};
+  const order = PHONE ? {now: 0, again: 1, pinned: 2, off: 3, offAgain: 4, phone: 5, phoneAgain: 6, phonePinned: 7, phoneOff: 8, phoneOffAgain: 9} :
+    {before: 0, beforeAgain: 1, now: 2, again: 3, pinned: 4};
   const rows = RUNS.slice().sort((a, b) => (order[a.role] ?? 9) - (order[b.role] ?? 9));
   const npuCell = (r, what) => { const x = npuRow(r, what); return `${f1(x[1])}（${times(x[3])}）`; };
   const cols = [['帧时间中位', r => f1(r.wall.median)], ['GPU 忙', r => f1(r.split.gpu)], ['其中 SampleRHS', r => f1(passOf(r, 'SampleRHS'))], ['其中 DiffuseLookup', r => f1(passOf(r, DL))],
     ['NPU 忙', r => f1(r.split.npu)], ['其中训练', r => npuCell(r, 'training')], ['其中推理', r => npuCell(r, 'inference')], ['GPU 与 NPU 同时', r => f1(r.split.gpu_npu)],
     ['只有 CPU', r => f1(r.split.cpu_only)], ['都在等', r => f1(r.split.idle)], ['等 GPU 的次数', r => String(Number(r.sync.perFrame))], ['驱动卡顿', r => f1(r.stall.mean)]];
   const line = r => `<tr${r === R ? ' class="main"' : ''}><td data-l="录制">${esc(runLabel(r))}${r === R ? '（本页）' : ''}</td>` + cols.map(c => `<td class="n" data-l="${c[0]}">${esc(c[1](r))}</td>`).join('') + '</tr>';
-  $('cmp').innerHTML = '<table class="stack"><thead><tr><th>录制</th>' + cols.map(c => `<th class="n">${c[0]}</th>`).join('') + '</tr></thead><tbody>' + rows.map(line).join('') +
+  $('cmp').innerHTML = '<table class="wide"><thead><tr><th>录制</th>' + cols.map(c => `<th class="n">${c[0]}</th>`).join('') + '</tr></thead><tbody>' + rows.map(line).join('') +
     (PRIOR.length ? `<tr class="sep"><td colspan="${cols.length + 1}">${esc(META.priorTitle || '更早的录制')}</td></tr>` + PRIOR.map(line).join('') : '') + '</tbody></table>';
   $('cmpCap').textContent = '单位 ms，每帧平均（帧时间是中位数）；括号里是 NPU 每帧运行的次数（RunSync）。' + (META.cmpNote || '');
-  if (before) {
+  if (PHONE) {
+    $('cmpTitle').textContent = META.phoneTitle || `和 ${OTHER} 比：同样的流程，一帧 ${f1(PHONE.wall.median)} → ${f1(R.wall.median)} ms`;
+    $('cmpText').innerHTML = phoneText();
+  } else if (before) {
     const dW = before.wall.median - R.wall.median;
     const spread = Math.max(again ? Math.abs(again.wall.median - R.wall.median) : 0, beforeAgain ? Math.abs(beforeAgain.wall.median - before.wall.median) : 0);
     // With a repeat of both flows the repeats' spread says what a difference is worth; without, 3 ms.
@@ -326,57 +376,352 @@ if (RUNS.length + PRIOR.length > 1) {
   } else $('cmpTitle').textContent = '几次录制的对比';
 }
 
-// ---- Flowchart: the frame's steps top to bottom, one column per unit.
-function drawFlow() {
-  const svg = $('flow'), steps = R.steps;
-  const col = {cpu: 16, gpu: 346, npu: 676}, cw = 308, top = 50, rh = 56, gy = 20;
-  const H = top + steps.length * (rh + gy) + 10, Wd = 1000;
-  svg.setAttribute('viewBox', `0 0 ${Wd} ${H}`);
-  let o = '<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="var(--mute)"/></marker><pattern id="hw2" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="7" height="7" fill="var(--wait)"/><line x1="0" y1="0" x2="0" y2="7" stroke="var(--line)" stroke-width="2"/></pattern></defs>';
-  for (const [k, l, c] of [['cpu', 'CPU 渲染线程', 'var(--cpu)'], ['gpu', 'GPU（一个队列）', 'var(--gpu)'], ['npu', 'NPU（NNRt）', 'var(--npu)']]) {
-    o += `<text x="${col[k] + cw / 2}" y="22" font-size="15" font-weight="600" text-anchor="middle" fill="${c}">${l}</text>`;
-    o += `<line x1="${col[k] + cw / 2}" x2="${col[k] + cw / 2}" y1="32" y2="${H - 6}" stroke="var(--line)" stroke-dasharray="2 5"/>`;
+// ---- This phone against the other one: the same package, bake and flow (roles "now" and "phone").
+function phoneText() {
+  const P = PHONE, arrow = (a, b) => `${f1(a)} → ${f1(b)}`;
+  const names = [...new Set(P.passes.concat(R.passes).map(p => p[0]))].filter(n => Math.max(passOf(P, n), passOf(R, n)) >= 1);
+  const gain = n => passOf(P, n) - passOf(R, n);
+  const faster = names.filter(n => gain(n) >= 0.3).sort((a, b) => gain(b) - gain(a));
+  const even = names.filter(n => Math.abs(gain(n)) < 0.3), slower = names.filter(n => gain(n) <= -0.3).sort((a, b) => gain(a) - gain(b));
+  const one = n => `${esc(passName(n))} ${arrow(passOf(P, n), passOf(R, n))}`;
+  const tr0 = npuRow(P, 'training'), tr1 = npuRow(R, 'training'), in0 = npuRow(P, 'inference'), in1 = npuRow(R, 'inference');
+  const alone0 = P.split.npu - P.split.gpu_npu, alone1 = R.split.npu - R.split.gpu_npu;
+  let o = `<p>${esc(META.change || '')}帧时间中位数 ${esc(OTHER)} ${f1(P.wall.median)} ms，${esc(THIS)} ${f1(R.wall.median)} ms${phoneAgain && again ? `（两台各再录一次：${f1(phoneAgain.wall.median)} 和 ${f1(again.wall.median)} ms）` : ''}。下面的数字都是 ${esc(OTHER)} → ${esc(THIS)}，单位 ms：</p><ul>`;
+  o += `<li><b>GPU 每帧忙 ${arrow(P.split.gpu, R.split.gpu)}。</b>做的 pass 完全一样。${faster.length ? `明显变快的：${faster.map(one).join('，')}。` : ''}${even.length ? `几乎没变的：${even.map(one).join('，')}。` : ''}${slower.length ? `变慢的：${slower.map(one).join('，')}。` : ''}${esc(META.gpuNote || '')}</li>`;
+  o += `<li><b>NPU 每帧忙 ${arrow(P.split.npu, R.split.npu)}。</b>训练一次 ${arrow(tr0[2], tr1[2])}，推理一个 tile ${arrow(in0[2], in1[2])}。${esc(META.npuNote || '')}</li>`;
+  o += `<li><b>GPU 和 NPU 同时工作 ${arrow(P.split.gpu_npu, R.split.gpu_npu)}，只有 NPU 在忙 ${arrow(alone0, alone1)}。</b>${esc(META.overlapNote || '')}</li>`;
+  o += `<li><b>只有 CPU 在干活 ${arrow(P.split.cpu_only, R.split.cpu_only)}${Math.max(P.split.idle, R.split.idle) >= 0.1 ? `，三者都在等 ${arrow(P.split.idle, R.split.idle)}` : ''}。</b>${esc(META.cpuNote || '')}</li>`;
+  o += '</ul>';
+  if (pinned && phonePinned) o += `<p>两台都把 GPU 和内存锁在各自的最高频率再录：帧时间中位数 ${arrow(phonePinned.wall.median, pinned.wall.median)} ms，GPU 每帧忙 ${arrow(phonePinned.split.gpu, pinned.split.gpu)} ms。${esc(META.governor || '')}</p>`;
+  if (META.offNote) o += `<p>${esc(META.offNote)}</p>`;
+  if (META.conclusion) o += `<p>${esc(META.conclusion)}</p>`;
+  return o;
+}
+
+// ---- Flowchart: one frame's passes top to bottom, one column per unit.
+// What a pass does, by its name in the runtime (a name that comes twice in one submit carries its batch).
+const GLOSS = {
+  'GBufferDepth': '深度预通道',
+  'GBufferRaster': '光栅化 G-buffer（8 个目标）',
+  'GBufferFinish': '天空、视线方向、漫反射 / 镜面掩码',
+  'FirstSmoothPass': '逐像素光线 G-buffer（旧流程）',
+  'clear counts (render)': '渲染批计数清零',
+  'prefix sum (render, diff)': '漫反射像素前缀和',
+  'prefix sum (render, spec)': '镜面像素前缀和',
+  'TrainSample': '训练样本：屏幕像素 + 样本池',
+  'RandomSmooth': '训练样本随机游走（旧流程）',
+  'SampleRHS': '训练目标路径：光线、反弹、查表',
+  'clear counts (rhs)': 'RHS 批计数清零',
+  'prefix sum (rhs, diff)': 'RHS 批前缀和',
+  'CompactBatch (rhs)': 'RHS 批压缩成输入行',
+  'CompactBatch (lhs)': 'LHS 批压缩成输入行',
+  'CompactBatch': '批压缩成网络输入行',
+  'grid lookups to tiles (rhs)': 'RHS 推理输入',
+  'outputs to rows (rhs)': 'RHS 推理输出写回',
+  'ResolveBatch': 'RHS 颜色：乘网络输出、加自发光',
+  'clear counts (lhs)': 'LHS 批计数清零',
+  'prefix sum (lhs, diff)': 'LHS 批前缀和（漫反射）',
+  'prefix sum (lhs, spec)': 'LHS 批前缀和（镜面）',
+  'ConeTrace': '训练样本锥追踪：每样本 8 条光线',
+  'SpecPrimary': '训练样本的环境色 / 镜像反照率',
+  'ResolveRHS': '训练目标：各条 RHS 路径取平均',
+  'CompactPass': '渲染批压缩成网络输入行',
+  'training inputs and targets (lhs)': '查训练网格，写训练 tile',
+  'ClusterReproject': '上一帧的簇历史重投影到本帧',
+  'clear ray-budget counters': '光线预算计数清零',
+  'ConeTraceScreen': '镜面像素的簇光线，更新簇历史',
+  'MirrorAlbedoHalf': '镜像反照率：每 2×2 块一条光线',
+  'ClusterSpatialReuse': '邻域簇复用，写镜面输入行',
+  'DiffuseLookup': '粗糙像素查烘焙表',
+  'DiffuseLookup (beside the networks)': '粗糙像素查烘焙表',
+  'grid gradients (lhs)': 'NPU 返回的梯度散射到网格',
+  'optimizer (primary grid)': '主网格 Adam + EMA',
+  'optimizer (cluster grid)': '簇网格 Adam + EMA',
+  'grid lookups to tiles (render)': '查推理网格，写 NPU tile',
+  'outputs to rows (render)': 'NPU 输出写回行',
+  'ResolvePass': '网络输出乘回颜色，合成画面',
+  'PostFilterPass': '双边滤波',
+  'PostFXAAPass': 'FXAA 抗锯齿',
+  'IsolatedHighlightPass': '孤立高光滤波',
+  'previous-frame copies': '方向、法线、镜面掩码留给下一帧',
+  'Display: tone mapping to 8 bits': '色调映射到 8 位',
+  'copy to the swapchain image': '拷贝到交换链图像',
+  'clear cluster history': '清空簇历史',
+};
+const gloss = name => GLOSS[name] ?? GLOSS[name.replace(/ \((?:render|rhs|lhs)\)$/, '')] ?? '';
+const num = x => x < 0.995 ? x.toFixed(2) : f1(x);
+const fms = x => num(x) + ' ms';
+const measureCtx = document.createElement('canvas').getContext('2d');
+const measure = (t, px, weight = 400) => {
+  measureCtx.font = `${weight} ${px}px Inter, "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif`;
+  return measureCtx.measureText(t).width;
+};
+const fitM = (t, px, w, weight = 400) => {
+  if (measure(t, px, weight) <= w) return t;
+  let n = t.length;
+  while (n > 1 && measure(t.slice(0, n) + '…', px, weight) > w) n--;
+  return t.slice(0, n) + '…';
+};
+// Another frame's work: its title without the frame, which the detail line names.
+const otherFrame = n => n.rel < 0 ? '上一帧的' : '下一帧的';
+const bareTitle = n => n.title.replace(/（[上下]一帧的）$/, '');
+const ownItem = n => !n.rel;
+const opened = n => n.lane === 'gpu' && ownItem(n) && n.passes && n.passes.length > 0;   // drawn pass by pass
+const idles = n => n.idle >= 1;   // the GPU has nothing to do for a while after this submit
+// The longest pass of a run, and of the one its bars go on to (drawFlow's view.more).
+const longestIn = (run, view) => Math.max(longestOf(run.steps), ...(view && view.more ? view.columns[0].run.flowPasses.map(p => p[2]) : []));
+const longestOf = steps => Math.max(1e-3, ...steps.flat().filter(opened).flatMap(n => n.passes.map(p => p[1])));
+// The time of a pass of the frame in another run: by its submit, its name and its occurrence there.
+const passesOf = run => {
+  if (!run || !run.flowPasses) return () => undefined;
+  const byKey = {}, used = {};
+  for (const [submit, name, ms] of run.flowPasses) (byKey[submit + '|' + name] ||= []).push(ms);
+  return (submit, name) => { const k = submit + '|' + name, i = used[k] || 0; used[k] = i + 1; return (byKey[k] || [])[i]; };
+};
+const shortName = s => s.replace(/ Pro.*$/, '');
+// Draws a run's flowchart. `view` sets other runs beside it: {head: the name over the run's own column, columns: [{run, head,
+// full: how the hover text names it, ink: the colour of its numbers, hot(own, other): 'own' or 'other' for the number of a
+// pass that is to stand out}, ...], group: a name over the run's own column and the first of the others, more: that a pass's
+// bar goes on in red by what the first of the others takes longer}; or null.
+function drawFlow(svg, run, view) {
+  const columns = view ? view.columns.map(c => ({...c, pass: passesOf(c.run)})) : [], steps = run.steps, others = steps.flat().some(n => n.rel);
+  const hatch = `hw-${svg.id}`, arrow = `ar-${svg.id}`, longestPass = longestIn(run, view);
+  // The same item (a submit, an NPU run, named CPU work) in each of the other runs: [unit, title, ms, GPU idle after it].
+  const itemIn = (c, n) => (c.run.flowItems || []).find(i => i[0] === n.lane && i[1] === n.title);
+  const cw1 = 54, oc = cw1 * columns.length;   // the width of one of the other runs' columns in the GPU's boxes, and of all
+  const COL = {cpu: [16, 256], gpu: [292, 416 + oc], npu: [728 + oc, 256]};   // x, width
+  const top = view ? (view.group ? 74 : 58) : 50, gap = 28, headH = 34, rowH = 25, holdH = 40, idleH = 44, W = 1000 + oc;
+  // A box's height: a line more where it gives the times of several other runs.
+  const boxH = n => ownItem(n) && columns.filter(c => itemIn(c, n)).length > 1 ? 76 : 56;
+  const submitH = n => headH + n.passes.length * rowH + 8;
+  const itemH = n => opened(n) ? submitH(n) + (idles(n) ? idleH : 0) : boxH(n);
+  const rows = [], stackGap = 12;   // several items of one unit in a step stand below each other
+  let y = top;
+  for (const step of steps) {
+    const tall = {};
+    for (const n of step) tall[n.lane] = (n.lane in tall ? tall[n.lane] + stackGap : 0) + itemH(n);
+    const h = Math.max(...Object.values(tall));
+    rows.push({y, h});
+    y += h + gap;
+  }
+  const H = y - gap + 14;
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  const tint = {gpu: 'var(--gput)', npu: 'var(--nput)', cpu: 'var(--cput)'}, ink = {gpu: 'var(--gpu)', npu: 'var(--npu)', cpu: 'var(--cpu)'};
+  let o = `<defs><marker id="${arrow}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="var(--mute)"/></marker><pattern id="${hatch}" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="7" height="7" fill="var(--wait)"/><line x1="0" y1="0" x2="0" y2="7" stroke="var(--line)" stroke-width="2"/></pattern></defs>`;
+  for (const [k, l] of [['cpu', 'CPU 渲染线程'], ['gpu', 'GPU（一个队列）'], ['npu', 'NPU（NNRt）']]) {
+    const [x, w] = COL[k];
+    o += `<text x="${x + w / 2}" y="22" font-size="15" font-weight="600" text-anchor="middle" fill="${ink[k]}">${l}</text>`;
+    o += `<line x1="${x + w / 2}" x2="${x + w / 2}" y1="32" y2="${H - 6}" stroke="var(--line)" stroke-dasharray="2 5"/>`;
+  }
+  if (view) {
+    const xr = COL.gpu[0] + COL.gpu[1] - 10, yh = top - 14;
+    o += `<text x="${xr - oc}" y="${yh}" font-size="11.5" text-anchor="end" fill="var(--ink)">${esc(view.head)}</text>`;
+    columns.forEach((c, k) => { o += `<text x="${xr - cw1 * (columns.length - 1 - k)}" y="${yh}" font-size="11.5" text-anchor="end" fill="${c.ink}">${esc(c.head)}</text>`; });
+    if (view.group) {
+      const xa = xr - oc - 36, xb = xr - cw1 * (columns.length - 1);
+      o += `<text x="${(xa + xb) / 2}" y="${yh - 19}" font-size="11.5" text-anchor="middle" fill="var(--ink)">${esc(view.group)}</text><line x1="${xa}" x2="${xb}" y1="${yh - 14}" y2="${yh - 14}" stroke="var(--line)"/>`;
+    }
   }
   const centers = [];
   steps.forEach((step, i) => {
-    const y0 = top + i * (rh + gy), cs = [];
+    const {y: ys, h} = rows[i], cs = {};   // cs: where the step's items of each unit begin and end
     const lanes = new Set(step.map(n => n.lane));
-    if (!lanes.has('cpu')) {
-      const waitNpu = lanes.has('npu');
-      const unwaited = !waitNpu && step.every(n => n.async);
-      o += `<rect x="${col.cpu + 40}" y="${y0 + 8}" width="${cw - 80}" height="${rh - 16}" rx="6" fill="${unwaited ? 'none' : 'url(#hw2)'}" ${unwaited ? 'stroke="var(--line)" stroke-dasharray="3 4"' : ''} data-tip="${esc(waitNpu ? 'CPU 阻塞在 RunSync 里，等 NPU 算完' : unwaited ? 'CPU 提交这一段后不等它做完，接着准备下一次提交；队列按提交顺序执行，下一次等待时它已经做完' : 'CPU 阻塞在 vkWaitForFences 里，等 GPU 做完这一段')}"/>`;
-      o += `<text x="${col.cpu + cw / 2}" y="${y0 + rh / 2 + 5}" font-size="12" text-anchor="middle" fill="var(--mute)">${waitNpu ? '等待 NPU' : unwaited ? '提交，不等它做完' : '提交，然后等待 GPU'}</text>`;
+    // What the CPU does while a step without CPU work of this frame runs (nothing drawn beside other frames' work).
+    if (!lanes.has('cpu') && step.some(ownItem)) {
+      const [x, w] = COL.cpu;
+      const waitNpu = step.some(n => n.lane === 'npu' && ownItem(n));
+      const unwaited = !waitNpu && step.filter(n => n.lane === 'gpu' && ownItem(n)).every(n => n.async);
+      o += `<rect x="${x + 36}" y="${ys + 8}" width="${w - 72}" height="${holdH}" rx="6" fill="${unwaited ? 'none' : `url(#${hatch})`}" ${unwaited ? 'stroke="var(--line)" stroke-dasharray="3 4"' : ''} data-tip="${esc(waitNpu ? 'CPU 阻塞在 RunSync 里，等 NPU 算完' : unwaited ? 'CPU 提交这一段后不等它做完，接着准备下一次提交；队列按提交顺序执行，下一次等待时它已经做完' : 'CPU 阻塞在 vkWaitForFences 里，等 GPU 做完这一段')}"/>`;
+      o += `<text x="${x + w / 2}" y="${ys + 8 + holdH / 2 + 4}" font-size="12" text-anchor="middle" fill="var(--mute)">${waitNpu ? '等待 NPU' : unwaited ? '提交，不等它做完' : '提交，然后等待 GPU'}</text>`;
     }
     if (step.length > 1) {
-      const xs = step.map(n => col[n.lane]), x0 = Math.min(...xs) - 8, x1 = Math.max(...xs) + cw + 8;
-      o += `<rect x="${x0}" y="${y0 - 8}" width="${x1 - x0}" height="${rh + 16}" rx="10" fill="none" stroke="var(--ink)" stroke-dasharray="5 4"/><text x="${lanes.has('npu') ? x1 - 4 : x0 + 4}" y="${y0 - 12}" font-size="12" text-anchor="${lanes.has('npu') ? 'end' : 'start'}" fill="var(--ink)">同时运行</text>`;
+      const x0 = Math.min(...step.map(n => COL[n.lane][0])) - 8, x1 = Math.max(...step.map(n => COL[n.lane][0] + COL[n.lane][1])) + 8;
+      o += `<rect x="${x0}" y="${ys - 8}" width="${x1 - x0}" height="${h + 16}" rx="10" fill="none" stroke="var(--mute)" stroke-width="1.3" stroke-dasharray="1.5 4" stroke-linecap="round"/>`;
+      o += `<text x="${lanes.has('npu') ? x1 - 4 : x0 + 4}" y="${ys - 12}" font-size="12" text-anchor="${lanes.has('npu') ? 'end' : 'start'}" fill="var(--mute)">同时运行</text>`;
     }
     for (const n of step) {
-      const x0 = col[n.lane], c = n.lane === 'gpu' ? 'var(--gpu)' : n.lane === 'npu' ? 'var(--npu)' : 'var(--cpu)', t = n.lane === 'gpu' ? 'var(--gput)' : n.lane === 'npu' ? 'var(--nput)' : 'var(--cput)';
-      const stall = n.lane === 'cpu' && n.stall;
-      let detail = '';
-      if (n.lane === 'gpu') detail = n.parts.slice(0, 3).map(([p, v]) => `${p.replace(' (beside the networks)', '').replace('grid lookups to tiles', 'grid lookups')} ${f1(v)}`).join(' · ') + (n.parts.length > 3 ? ' · …' : '');
-      if (n.lane === 'npu') detail = `${n.tiles} 个 tile，RunSync 共 ${f1(n.busy)} ms${n.batch ? '（' + n.batch + ' 批）' : ''}`;
-      if (n.lane === 'cpu') detail = stall ? `${n.often} / ${R.stepsFrames} 帧出现，最长 ${f1(n.max)} ms` : `${f1(n.min)}–${f1(n.max)} ms`;
-      const tipT = `${n.title}：平均 ${f1(n.ms)} ms（${f1(n.min)}–${f1(n.max)}）` + (n.parts ? ' · ' + n.parts.map(([p, v]) => `${p} ${f1(v)}`).join('，') : '');
-      o += `<rect x="${x0}" y="${y0}" width="${cw}" height="${rh}" rx="7" fill="${t}" stroke="${stall ? 'var(--alarm)' : c}" stroke-width="${stall ? 2.5 : 1.5}" data-tip="${esc(tipT)}"/>`;
-      o += `<text x="${x0 + 12}" y="${y0 + 23}" font-size="13.5" font-weight="600" fill="var(--ink)" pointer-events="none">${esc(n.title.length > 21 ? n.title.slice(0, 20) + '…' : n.title)}</text>`;
-      o += `<text x="${x0 + cw - 10}" y="${y0 + 23}" font-size="14" font-weight="600" text-anchor="end" fill="${stall ? 'var(--alarm)' : 'var(--ink)'}" pointer-events="none">${f1(n.ms)} ms</text>`;
-      o += `<text x="${x0 + 12}" y="${y0 + 43}" font-size="11.5" fill="var(--mute)" pointer-events="none">${esc(fit(detail, 11.5, cw - 26))}</text>`;
-      cs.push({x: x0 + cw / 2, top: y0, bottom: y0 + rh});
+      const [x0, cw] = COL[n.lane], c = ink[n.lane], hn = itemH(n);
+      const there = ownItem(n) ? columns.map(v => itemIn(v, n)) : columns.map(() => undefined);   // per other run
+      const said = k => columns.map((v, i) => there[i] ? ` · ${v.full} ${fms(there[i][k])}` : '').join('');   // for the hover text
+      const y0 = n.lane in cs ? cs[n.lane].bottom + stackGap : ys;
+      if (n.lane in cs) o += `<line x1="${x0 + cw / 2}" x2="${x0 + cw / 2}" y1="${y0 - stackGap}" y2="${y0}" stroke="var(--mute)" stroke-width="1.3"/>`;
+      const xo = x0 + cw - 10, xt = xo - (n.lane === 'gpu' ? oc : 0);   // where the last column and the run's own times end
+      const cell = (i, v, y, size, hot) => v === undefined ? '' :
+        `<text x="${xo - cw1 * (columns.length - 1 - i)}" y="${y}" font-size="${size}" ${hot ? 'font-weight="600"' : ''} text-anchor="end" fill="${hot ? 'var(--alarmt)' : columns[i].ink}" pointer-events="none">${num(v)}</text>`;
+      if (opened(n) && idles(n)) {
+        // Nothing for the GPU to do between this submit and the next one.
+        const yi = y0 + submitH(n) + 8, npu = step.find(m => m.lane === 'npu' && ownItem(m));
+        const tipI = `从这次提交做完到下一次提交开始，GPU 没有活干，平均 ${fms(n.idle)}` + (npu ? `：下一次提交要用 NPU 算出的结果，NPU 这时还没算完；算完以后 CPU 还要取回结果、录制、提交，GPU 再从空闲里启动` : '');
+        o += `<rect x="${x0}" y="${yi}" width="${cw}" height="${idleH - 8}" rx="6" fill="url(#${hatch})" data-tip="${esc(tipI + said(3))}"/>`;
+        there.forEach((t, i) => { o += cell(i, t && t[3], yi + 23, 12.5); });
+        o += `<text x="${x0 + 12}" y="${yi + 23}" font-size="13" font-weight="600" fill="var(--ink)" pointer-events="none">GPU 空着${npu ? '，等 NPU 算完' : ''}</text>`;
+        o += `<text x="${xt}" y="${yi + 23}" font-size="14" font-weight="600" text-anchor="end" fill="var(--ink)" pointer-events="none">${fms(n.idle)}</text>`;
+      }
+      if (opened(n)) {
+        // One submit of this frame: a frame with a row per pass, its time, and a bar for the time.
+        const total = fms(n.ms);
+        const tipG = `${n.title}：一次提交，${n.passes.length} 个 pass，共 ${total}（${fms(n.min)}–${fms(n.max)}），提交后 CPU ${n.async ? '不等它做完' : '等它做完'}${said(2)}`;
+        o += `<rect x="${x0}" y="${y0}" width="${cw}" height="${submitH(n)}" rx="8" fill="${tint.gpu}" stroke="${c}" stroke-width="1.5" data-tip="${esc(tipG)}"/>`;
+        o += `<text x="${x0 + 12}" y="${y0 + 22}" font-size="13.5" font-weight="600" fill="var(--ink)" pointer-events="none">${esc(fitM(n.title, 13.5, cw - oc - 34 - measure(total, 14, 600), 600))}</text>`;
+        o += `<text x="${xt}" y="${y0 + 22}" font-size="14" font-weight="600" text-anchor="end" fill="var(--ink)" pointer-events="none">${total}</text>`;
+        there.forEach((t, i) => { o += cell(i, t && t[2], y0 + 22, 12.5); });
+        o += `<line x1="${x0 + 10}" x2="${x0 + cw - 10}" y1="${y0 + headH - 3}" y2="${y0 + headH - 3}" stroke="${c}" stroke-opacity=".35"/>`;
+        // Three columns in the submit: the pass's name, what it does, its time; and its time in each of the other runs.
+        const timeCol = Math.max(...n.passes.map(p => measure(fms(p[1]), 12)));
+        const nameCol = Math.min(Math.max(...n.passes.map(p => measure(p[0], 12, 600))), cw - oc - 24 - timeCol - 24 - 110);
+        const glossX = x0 + 12 + nameCol + 14, glossRoom = xt - timeCol - 12 - glossX;
+        n.passes.forEach(([name, ms, lo, hi], k) => {
+          const ry = y0 + headH + k * rowH, g = gloss(name), time = fms(ms);
+          const over = columns.map(v => v.pass(n.title, name));
+          const hot = columns.map((v, i) => over[i] !== undefined && v.hot ? v.hot(ms, over[i]) : ''), marked = hot.includes('own');
+          const tip = `${name}${g ? '：' + g : ''} · 平均 ${time}（最短 ${fms(lo)}，最长 ${fms(hi)}）` + columns.map((v, i) => over[i] === undefined ? '' : ` · ${v.full} ${fms(over[i])}`).join('');
+          const barOf = t => (cw - 24) * t / longestPass, more = view && view.more && over[0] > ms ? barOf(over[0] - ms) : 0;
+          o += `<g data-tip="${esc(tip)}"><rect x="${x0 + 4}" y="${ry}" width="${cw - 8}" height="${rowH}" fill="#000" fill-opacity="0"/>`;
+          o += `<rect x="${x0 + 12}" y="${ry + rowH - 6}" width="${Math.max(1.5, barOf(ms)).toFixed(1)}" height="3" rx="1.5" fill="${marked ? 'var(--alarm)' : c}" opacity="${marked ? 1 : .6}" pointer-events="none"/>`;
+          if (more >= 1) o += `<rect x="${(x0 + 12 + Math.max(1.5, barOf(ms))).toFixed(1)}" y="${ry + rowH - 6}" width="${more.toFixed(1)}" height="3" rx="1.5" fill="var(--alarm)" pointer-events="none"/>`;
+          o += `<text x="${x0 + 12}" y="${ry + 14}" font-size="12" font-weight="600" fill="var(--ink)" pointer-events="none">${esc(fitM(name, 12, nameCol, 600))}</text>`;
+          if (g) o += `<text x="${glossX.toFixed(1)}" y="${ry + 14}" font-size="11.5" fill="var(--mute)" pointer-events="none">${esc(fitM(g, 11.5, glossRoom))}</text>`;
+          over.forEach((v, i) => { o += cell(i, v, ry + 14, 11.5, hot[i] === 'other'); });
+          o += `<text x="${xt}" y="${ry + 14}" font-size="12" ${marked ? 'font-weight="600"' : ''} text-anchor="end" fill="${marked ? 'var(--alarmt)' : 'var(--ink)'}" pointer-events="none">${time}</text></g>`;
+        });
+      } else {
+        // A box: CPU work, an NPU run, or another frame's work beside this one's (dashed, total only).
+        const ctx = !ownItem(n), stall = n.lane === 'cpu' && n.stall;
+        let detail = '', title = bareTitle(n);
+        if (n.lane === 'gpu') detail = `${n.passes.length} 个 pass：${n.passes[0][0]}${n.passes.length > 1 ? ' … ' + n.passes[n.passes.length - 1][0] : ''}`;
+        if (n.lane === 'npu') {
+          // The training graph runs forward and backward: said in the detail line, the title stays short.
+          const both = title.includes('（前向 + 反向）');
+          title = title.replace('（前向 + 反向）', '');
+          detail = [both ? '前向 + 反向' : '', n.tiles > 1 ? `${n.tiles} 个 tile，RunSync 共 ${fms(n.busy)}` : '', n.batch ? n.batch + ' 批' : ''].filter(Boolean).join('，');
+        }
+        if (n.lane === 'cpu') detail = stall ? `${n.often} / ${run.stepsFrames} 帧出现，最长 ${fms(n.max)}` : `${num(n.min)}–${fms(n.max)}`;
+        if (ctx) detail = `${otherFrame(n)} · ${detail}`;
+        // The other runs' times: one stands at the end of the detail line, several in a line of their own.
+        const given = columns.map((v, i) => there[i] && [v, there[i][2]]).filter(Boolean), tall = given.length > 1, beside = given.length === 1 ? `${given[0][0].head}：${fms(given[0][1])}` : '';
+        const tipT = `${n.title}：平均 ${fms(n.ms)}（${fms(n.min)}–${fms(n.max)}）` + said(2) + (n.title === 'vkQueuePresentKHR' && others ? ' · GPU 做完这一帧的收尾之前就调用了：交换链等显示 pass 的信号量' : '') + (ctx ? ' · 别的帧的工作，和这一帧的同时进行' + (n.passes ? '；它的 pass 和这一帧的一样，耗时见这一帧的框' : '') : '');
+        const time = fms(n.ms);
+        o += `<rect x="${x0}" y="${y0}" width="${cw}" height="${hn}" rx="7" fill="${ctx ? 'none' : tint[n.lane]}" stroke="${stall ? 'var(--alarm)' : c}" stroke-width="${stall ? 2.5 : 1.5}" ${ctx ? 'stroke-dasharray="6 4"' : ''} data-tip="${esc(tipT)}"/>`;
+        o += `<text x="${x0 + 12}" y="${y0 + 23}" font-size="13.5" font-weight="600" fill="${ctx ? 'var(--mute)' : 'var(--ink)'}" pointer-events="none">${esc(fitM(title, 13.5, xt - x0 - 24 - measure(time, 14, 600), 600))}</text>`;
+        o += `<text x="${xt}" y="${y0 + 23}" font-size="14" font-weight="600" text-anchor="end" fill="${stall ? 'var(--alarm)' : ctx ? 'var(--mute)' : 'var(--ink)'}" pointer-events="none">${time}</text>`;
+        o += `<text x="${x0 + 12}" y="${y0 + 43}" font-size="11.5" fill="var(--mute)" pointer-events="none">${esc(fitM(detail, 11.5, cw - 24 - (beside ? measure(beside, 11.5) + 10 : 0)))}</text>`;
+        if (beside) o += `<text x="${xo}" y="${y0 + 43}" font-size="11.5" text-anchor="end" fill="var(--mute)" pointer-events="none">${esc(beside)}</text>`;
+        if (tall) given.forEach(([v, t], i) => {
+          const last = i === given.length - 1;
+          o += `<text x="${last ? xo : x0 + 12 + i * (cw - 24) / given.length}" y="${y0 + 63}" font-size="11.5" text-anchor="${last ? 'end' : 'start'}" fill="${v.ink}" pointer-events="none">${esc(`${v.head}：${fms(t)}`)}</text>`;
+        });
+      }
+      (cs[n.lane] ||= {x: x0 + cw / 2, top: y0}).bottom = y0 + hn;
     }
-    centers.push(cs);
+    centers.push(Object.values(cs));
   });
-  // Arrows from every node of a step to every node of the next (a fork or a join where a step runs two at once).
-  for (let i = 1; i < centers.length; i++) for (const a of centers[i - 1]) for (const b of centers[i]) {
-    const ym = (a.bottom + b.top) / 2;
-    o += `<path d="M${a.x} ${a.bottom}V${ym}H${b.x}V${b.top - 2}" fill="none" stroke="var(--mute)" stroke-width="1.3" marker-end="url(#ar)"/>`;
+  // Arrows from every item of a step to every item of the next, turning in the gap between the two steps.
+  for (let i = 1; i < centers.length; i++) {
+    const ym = rows[i].y - gap / 2;
+    for (const a of centers[i - 1]) for (const b of centers[i])
+      o += `<path d="M${a.x} ${a.bottom}V${ym}H${b.x}V${b.top - 2}" fill="none" stroke="var(--mute)" stroke-width="1.3" marker-end="url(#${arrow})"/>`;
   }
   svg.innerHTML = o;
 }
-drawFlow();
-const parallelSteps = R.steps.filter(st => st.length > 1).length;
-$('flowCap').textContent = `每个方框是一步，数字是 ${R.stepsFrames} 帧（共 ${R.frames} 帧里步骤顺序相同的那些）的平均。GPU 方框是一次提交的命令缓冲。整帧里 CPU 有 ${Number(R.sync.perFrame)} 次停下来等 GPU，每次在 GPU 干活的时间之外还要多等约 ${f1(R.sync.latency)} ms（另外每次提交的 vkQueueSubmit 调用约 ${f1(R.sync.call)} ms）${R.sync.unwaited > 1 ? `；另有 ${Number(R.sync.unwaited)} 个命令缓冲提交后不用等，轮到要它的结果时它已经做完` : ''}。虚线框是几个单元同时运行的地方，全帧 ${parallelSteps} 处${S.gpu_npu < 0.5 * S.npu && dlNow < 3 ? `；其中 DiffuseLookup 只有 ${f1(dlNow)} ms，NPU 训练的其余时间 GPU 空着` : ''}。`;
+const SAME = MOVES.find(m => m.main);   // the moving recording of the view the chart is about
+const stillColumns = [SAME && {run: SAME.moving, head: '移动', full: '相机移动时', ink: 'var(--ink)', hot: (own, other) => other - own >= 3 ? 'other' : ''},
+  PHONE && {run: PHONE, head: shortName(OTHER), full: OTHER + ' 上', ink: 'var(--mute)'}].filter(Boolean);
+const stillView = stillColumns.length ? {head: SAME ? '静止' : shortName(THIS), group: SAME && PHONE ? shortName(THIS) : '', columns: stillColumns, more: !!SAME} : null;
+const drawStill = () => drawFlow($('flow'), R, stillView);
+drawStill();
+if (document.fonts) document.fonts.ready.then(drawStill);   // measured again with the page's own fonts
+// How to read a flowchart, and what its numbers say.
+const flowRead = (run, columns, bars) => {
+  const parallelSteps = run.steps.filter(st => st.length > 1).length, withOthers = run.steps.flat().some(n => n.rel);
+  return `画的是一帧自己的工作，从上到下按执行顺序。GPU 一列里，实线大框是一次提交（一个命令缓冲），框里一行是一个 pass：右边是它在 GPU 上的平均耗时（前后两个时间戳之差，含它后面的屏障）${columns ? `，单位 ms，${columns}` : ''}，${bars || `下面的细条按${columns ? '左列的' : ''}耗时画`}。` +
+  (withOthers ? '虚线框是同时在跑的别的帧的工作（上一帧的收尾和推理、下一帧的开头），只给总时间，它们的 pass 和这一帧的一样。' : '') +
+  `点线框是几个单元同时运行的地方，全帧 ${parallelSteps} 处。把鼠标移到一行上看最短和最长。`;
+};
+const flowSay = run => {
+  const ownGpu = run.steps.flat().filter(opened), withOthers = run.steps.flat().some(n => n.rel), waited = ownGpu.filter(idles);
+  const ownPasses = ownGpu.reduce((s, n) => s + n.passes.length, 0), ownGpuMs = ownGpu.reduce((s, n) => s + n.ms, 0);
+  return `这一帧的 ${ownPasses} 个 pass 合计 ${f1(ownGpuMs)} ms。` +
+  (waited.length ? `一帧 ${f1(run.wall.mean)} ms 里 GPU 有 ${f1(run.wall.mean - run.split.gpu)} ms 空着，其中 ${f1(waited.reduce((s, n) => s + n.idle, 0))} ms 就在斜纹框标出的${waited.length === 1 ? '那一处' : `${waited.length} 处`}。` : '') +
+  (withOthers ? '这一帧的开头在上一帧最后一个 tile 推理时就交给了 GPU，它的收尾在下一帧开始以后才跑完，这里都画在它自己的流程里。' : '') +
+  `数字是 ${run.stepsFrames} 帧的平均${run.stepsFrames < run.flowFrames ? `（共 ${run.flowFrames} 帧，另外 ${run.flowFrames - run.stepsFrames} 帧的 NPU tile 数不同，没有算进来）` : ''}。整帧里 CPU 有 ${Number(run.sync.perFrame)} 次停下来等 GPU，${run.sync.latency >= 0.05 ? `每次在 GPU 干活的时间之外还要多等约 ${f1(run.sync.latency)} ms` : '等的时候 GPU 都在干活，几乎不多等'}（另外每次提交的 vkQueueSubmit 调用约 ${f1(run.sync.call)} ms）。`;
+};
+const paragraphs = list => list.filter(Boolean).map(t => `<span style="display:block;margin-bottom:6px">${esc(t)}</span>`).join('');
+const flowLegend = (steps, more = [], bar = `pass 的耗时（最长的 ${fms(longestOf(steps))} 画满）`) => [
+  ['background:var(--gput);border:1.5px solid var(--gpu)', '这一帧的一次提交，一行一个 pass'],
+  ['border:1.5px dashed var(--mute)', '别的帧同时在跑的工作'],
+  ['border:1.5px dotted var(--mute)', '同时运行的几步'],
+  ['background:var(--gpu);opacity:.6;height:3px;width:22px;vertical-align:middle', bar],
+].concat(more).map(([css, l]) => `<span><i class="key" style="box-sizing:border-box;${css}"></i>${esc(l)}</span>`).join('');
+// What changes in this frame when the camera moves.
+const flowMoves = m => {
+  const sum = r => r.flowPasses.reduce((t, p) => t + p[2], 0), was = passesOf(R), all = m.moving.flowPasses.map(([submit, name, t]) => [name, was(submit, name) || 0, t]);
+  const more = all.filter(p => p[2] - p[1] >= 1).sort((a, b) => (b[2] - b[1]) - (a[2] - a[1])), less = all.filter(p => p[1] - p[2] >= 0.3);
+  const waits = R.steps.flat().filter(opened).filter(idles).length > 0, moving = m.moving.flowItems.every(i => i[3] < 1);
+  return `相机移动时（同一个视角）一帧 ${f1(R.wall.median)} → ${f1(m.moving.wall.median)} ms，这些 pass 合计 ${f1(sum(R))} → ${f1(sum(m.moving))} ms，多出来的是 ${more.map(p => `${p[0]}（${f1(p[1])} → ${f1(p[2])} ms）`).join('和 ')}。` +
+    (less.length ? `${less[0][0]} 等几个 pass 反而快了一点，因为系统把 GPU 的频率提高了。` : '') + (waits && moving ? '训练旁边的 GPU 工作这时比训练长，GPU 不用再等 NPU。' : '') +
+    `提交和 pass 的划分不变，图按静止时的先后画。${MOVES.length > 1 ? '光泽面更多的视角移动时更慢，见下一节。' : ''}`;
+};
+$('flowCap').innerHTML = paragraphs([flowRead(R, SAME && PHONE ? `三列依次是 ${THIS} 静止、${THIS} 移动、${OTHER} 静止（灰字）` : SAME ? '左列是相机静止时，右列是移动时' : PHONE ? `左列是 ${THIS}，右列灰字是 ${OTHER}` : '',
+  SAME ? '下面的细条，蓝色是静止时的耗时，红色是移动时多出来的' : ''), flowSay(R), SAME && flowMoves(SAME)]);
+$('flowLegend').innerHTML = SAME ? flowLegend(R.steps, [['background:var(--alarm);height:3px;width:22px;vertical-align:middle', '移动时多出来的耗时']], `静止时 pass 的耗时（${fms(longestIn(R, stillView))} 画满）`) : flowLegend(R.steps);
+
+// ---- The camera moves: the same view still and moving (MOVES), and the moving frame's flowchart with the still one's
+// times beside it.
+if (MOVES.length) {
+  const REUSE = 'ClusterSpatialReuse', CONE = 'ConeTraceScreen', reuse = r => passOf(r, REUSE), cone = r => passOf(r, CONE);
+  const [pw, ph] = (info.size || '640x360').split('x').map(Number), share = m => Math.round(100 * m.moving.glossy.mean / (pw * ph)) + '%';
+  const perPixel = r => Math.round(reuse(r) / r.glossy.mean * 1e6);   // ns
+  const M0 = MOVES[0];
+  $('moveBand').hidden = $('moveLink').hidden = false;
+  $('moveLink').innerHTML = `这是相机不动时的一帧。相机移动时一帧要 ${f1(Math.min(...MOVES.map(m => m.moving.wall.median)))}–${f1(Math.max(...MOVES.map(m => m.moving.wall.median)))} ms${M0.after ? `，刚停下的几秒里更长，到 ${f1(M0.after.wall)} ms` : ''}，见<a href="#moveBand">相机移动时的流程图</a>。`;
+  $('moveTitle').textContent = `相机移动时：一帧 ${f1(M0.still.wall.median)} → ${f1(M0.moving.wall.median)} ms，几乎都多在 ${REUSE} 上`;
+  $('moveText').innerHTML = `<p>光泽像素（由镜面网络算颜色的像素）的簇历史攒够 32 次观测就会锁定。锁定的像素直接用自己的历史，几乎不花时间；没锁定的像素每帧都要从周围 5 个像素的历史里聚合一次，这就是 ${REUSE} 做的事。相机只要动了，每个像素的观测数就被压到 4 以内，没有一个还能锁定，于是画面里每个光泽像素都要聚合：每个约 ${perPixel(M0.moving)} ns，静止时平均只有 ${perPixel(M0.still)} ns。所以移动时一帧有多慢，看的是画面里有多少光泽像素。${esc(META.moveSpeed || '')}</p>` +
+    (M0.after ? `<p>停下以后还要再慢约 ${M0.after.frames} 帧（${f1(M0.after.seconds)} 秒），而且比移动时更慢：像素要重新攒够 32 次观测才能锁定，这期间 ${REUSE} 照旧；${CONE} 又要为每个像素重新录一遍各个方向的深度，每帧都重新拟合一次簇，从 ${f1(cone(M0.moving))} ms 涨到 ${f1(M0.after.cone)} ms。</p>` : '') +
+    `<div class="scroll"><table class="moves"><thead><tr><th>视角</th><th>相机</th><th class="n">一帧</th><th class="n">帧率</th><th class="n">${REUSE}</th><th class="n">${CONE}</th><th class="n">其余 GPU pass 合计</th></tr></thead><tbody>` +
+    MOVES.map(m => [['静止', m.still.wall.median, m.stillAgain && m.stillAgain.wall.median, reuse(m.still), cone(m.still), m.still.split.gpu], ['移动', m.moving.wall.median, m.movingAgain && m.movingAgain.wall.median, reuse(m.moving), cone(m.moving), m.moving.split.gpu]]
+      .concat(m.after ? [[`停下后的 ${m.after.frames} 帧`, m.after.wall, 0, m.after.reuse, m.after.cone, m.after.gpu]] : [])
+      .map(([state, w, again, r, c, g], i) => `<tr${i ? '' : ' class="first"'}><td>${i ? '' : `${esc(m.label)}（光泽像素 ${share(m)}）`}</td><td>${state}</td><td class="n">${f1(w)}${again ? ` / ${f1(again)}` : ''}</td><td class="n">${f1(1000 / w)} fps</td><td class="n">${r >= 20 ? `<b>${f1(r)}</b>` : f1(r)}</td><td class="n">${c >= 15 ? `<b>${f1(c)}</b>` : f1(c)}</td><td class="n">${f1(g - r - c)}</td></tr>`).join('')).join('') +
+    `</tbody></table></div><p class="cap">单位 ms，一帧是中位数，pass 是平均；静止和移动各录了两次，两个数是两次的结果。${esc(META.moveNote || '')}</p>` + (META.moveFix ? `<p>${esc(META.moveFix)}</p>` : '');
+  $('moveSel').innerHTML = MOVES.map((m, i) => `<button type="button" data-i="${i}" aria-pressed="${i === 0}">${esc(m.label)}（${f1(m.moving.wall.median)} ms）</button>`).join('');
+  let mi = 0;
+  const still = m => ({head: '移动', columns: [{run: m.still, head: '静止', full: '静止时', ink: 'var(--mute)', hot: (own, other) => own - other >= 3 ? 'own' : ''}]});
+  // The frames around the start and the stop of the motion.
+  const drawMV = () => {
+    const m = MOVES[mi], svg = $('mvsvg'), W = svg.clientWidth, H = svg.clientHeight, d = m.series || [];
+    if (!d.length || !W) return;
+    const ml = 34, mr = 6, mt = 24, mb = 22, most = Math.max(...d.map(f => f[1])), unit = most > 100 ? 50 : 20, top = Math.ceil(most / unit) * unit;
+    const Y = v => mt + (H - mt - mb) * (1 - v / top), bw = (W - ml - mr) / d.length, X = i => ml + i * bw;
+    const first = d.findIndex(f => f[4]), last = d.length - 1 - d.slice().reverse().findIndex(f => f[4]);
+    let o = first >= 0 ? `<rect x="${X(first)}" y="${mt - 18}" width="${X(last + 1) - X(first)}" height="${H - mb - mt + 18}" fill="var(--ink)" opacity=".07"/><text x="${(X(first) + X(last + 1)) / 2}" y="${mt - 5}" font-size="12" text-anchor="middle" fill="var(--ink)">相机在动</text>` : '';
+    for (let v = 0; v <= top; v += unit) o += `<line x1="${ml}" x2="${W - mr}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--line)" stroke-width="${v ? 0.6 : 1}"/><text x="${ml - 5}" y="${Y(v) + 4}" font-size="11" text-anchor="end" fill="var(--mute)">${v}</text>`;
+    d.forEach(([n, wall, r, c, moved], i) => {
+      const w = Math.max(1, bw - Math.min(1, bw * 0.25)), tipT = `第 ${n} 帧 ${f1(wall)} ms，其中 ${REUSE} ${f1(r)} ms，${CONE} ${f1(c)} ms${moved ? '，相机在动' : ''}`;
+      o += `<g data-tip="${esc(tipT)}">` + [[r + c, wall, 'var(--gpu2)'], [r, r + c, 'var(--gpu)'], [0, r, 'var(--alarm)']].map(([lo, hi, fill]) => `<rect x="${X(i)}" y="${Y(hi)}" width="${w}" height="${Math.max(0, Y(lo) - Y(hi))}" fill="${fill}"/>`).join('') + '</g>';
+    });
+    const every = Math.max(10, Math.ceil(d.length / (W < 520 ? 5 : 12) / 10) * 10);
+    for (let i = 0; i < d.length; i += every) o += `<text x="${X(i + 0.5)}" y="${H - 6}" font-size="11" text-anchor="middle" fill="var(--mute)">${d[i][0]}</text>`;
+    svg.innerHTML = o;
+  };
+  const showMove = () => {
+    const m = MOVES[mi], r = m.after;
+    drawFlow($('flowMove'), m.moving, still(m));
+    drawMV();
+    $('mvCap').textContent = r ? `一帧一根柱子，单位 ms。相机从第 ${r.first} 帧动到第 ${r.last} 帧：第一帧就慢下来，停下以后过了 ${r.frames} 帧、约 ${f1(r.seconds)} 秒才恢复。` : '';
+    $('moveCap').innerHTML = paragraphs([flowRead(m.moving, '左列是相机移动时，右列灰字是同一个视角相机静止时') + `移动后多出 3 ms 以上的 pass 标成红色。`, flowSay(m.moving)]);
+    $('moveLegend').innerHTML = flowLegend(m.moving.steps, [['background:var(--alarm);height:3px;width:22px;vertical-align:middle', '移动后多出 3 ms 以上']]);
+  };
+  $('moveSel').addEventListener('click', ev => {
+    const b = ev.target.closest('button'); if (!b) return;
+    mi = Number(b.dataset.i);
+    for (const x of $('moveSel').querySelectorAll('button')) x.setAttribute('aria-pressed', x === b);
+    showMove();
+  });
+  showMove();
+  if (document.fonts) document.fonts.ready.then(showMove);
+  const roMV = new ResizeObserver(drawMV); roMV.observe($('mvsvg'));
+}
+// Every other band on the panel's colour, whichever are shown.
+[...document.querySelectorAll('section.band')].filter(b => !b.hidden).forEach((b, i) => b.classList.toggle('alt', i % 2 === 0));
 
 // ---- Per-frame split.
 const PF = [['gpuOnly', 'GPU 单独', 'var(--gpu)'], ['both', 'GPU 与 NPU 同时', 'url(#bh)'], ['npuOnly', 'NPU 单独', 'var(--npu)'], ['cpuRec', STALL ? '只有 CPU：录制（含驱动卡顿）' : '只有 CPU：录制命令', 'var(--cpu)'], ['cpuOther', '只有 CPU：其他', 'var(--cpu2)'], ['idle', '三者都在等', 'var(--idle)']];
@@ -385,10 +730,11 @@ $('pfCap').textContent = '每根柱子是一帧的墙钟时间，按“谁在工
 $('pfLegend').innerHTML = PF.map(([k, l, c]) => `<span><i class="key" style="background:${c === 'url(#bh)' ? 'repeating-linear-gradient(135deg,var(--gpu) 0 4px,var(--npu) 4px 8px)' : c}"></i>${esc(l)}</span>`).join('');
 function drawPF() {
   const s = $('pfsvg'), W = s.clientWidth, H = s.clientHeight, d = R.perFrame;
-  const ml = 34, mr = 6, mt = 8, mb = 22, top = Math.ceil(Math.max(...d.map(f => f.wall)) / 50) * 50;
+  const ml = 34, mr = 6, mt = 8, mb = 22, most = Math.max(...d.map(f => f.wall));
+  const unit = most > 100 ? 50 : most > 40 ? 20 : 10, top = Math.ceil(most / unit) * unit;
   const Y = v => mt + (H - mt - mb) * (1 - v / top), bw = (W - ml - mr) / d.length;
   let o = '<defs><pattern id="bh" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" fill="var(--gpu)"/><rect width="3" height="6" fill="var(--npu)"/></pattern></defs>';
-  for (let v = 0; v <= top; v += 50) o += `<line x1="${ml}" x2="${W - mr}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--line)" stroke-width="${v ? 0.6 : 1}"/><text x="${ml - 5}" y="${Y(v) + 4}" font-size="11" text-anchor="end" fill="var(--mute)">${v}</text>`;
+  for (let v = 0; v <= top; v += unit) o += `<line x1="${ml}" x2="${W - mr}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--line)" stroke-width="${v ? 0.6 : 1}"/><text x="${ml - 5}" y="${Y(v) + 4}" font-size="11" text-anchor="end" fill="var(--mute)">${v}</text>`;
   d.forEach((f, i) => {
     let acc = 0;
     const x = ml + i * bw + Math.min(1, bw * 0.15), w = Math.max(1, bw - Math.min(2, bw * 0.3));
@@ -407,11 +753,11 @@ const rec = R.record, pass = Object.fromEntries(R.passes.map(p => [p[0], p[1]]))
 const P = name => pass[name] || 0;
 const npuBusy = S.npu, inferRow = npuRow(R, 'inference'), inferNpu = inferRow[1], trainNpu = npuOf(R, 'training');
 const syncLoss = R.sync.perFrame * R.sync.latency;
-const gpuStep = name => R.steps.flat().find(n => n.lane === 'gpu' && n.parts.some(p => p[0] === name)) || {ms: 0};
-const clusterGpu = gpuStep('ConeTraceScreen').ms;
-const inferGroups = R.steps.flat().filter(n => n.lane === 'npu' && n.title.includes('推理')).length;
+const gpuStep = name => R.steps.flat().find(n => n.lane === 'gpu' && !n.rel && n.parts.some(p => p[0] === name)) || {ms: 0};
+const clusterGpu = gpuStep('ConeTraceScreen').ms, trainWait = gpuStep('ConeTraceScreen').idle || 0;
+const inferGroups = R.steps.flat().filter(n => n.lane === 'npu' && !n.rel && n.title.includes('推理')).length;
 const finds = [];
-if (pinned) finds.push({v: R.wall.median - pinned.wall.median, t: `系统调频让 GPU 跑在低频上`, g: `锁频时一帧短 ${f1(R.wall.median - pinned.wall.median)} ms`,
+if (pinned && R.wall.median - pinned.wall.median >= 1.5) finds.push({v: R.wall.median - pinned.wall.median, t: `系统调频让 GPU 跑在低频上`, g: `锁频时一帧短 ${f1(R.wall.median - pinned.wall.median)} ms`,
   p: `同样的 ${pinned.frames} 帧，把 GPU 和内存的最低频率锁在最高档再录：帧时间中位数 ${f1(R.wall.median)} → ${f1(pinned.wall.median)} ms，GPU 忙 ${f1(S.gpu)} → ${f1(pinned.split.gpu)} ms，SampleRHS ${f1(P('SampleRHS'))} → ${f1(passOf(pinned, 'SampleRHS'))} ms，网格编码 ${f1(P(GRID))} → ${f1(passOf(pinned, GRID))} ms，ConeTraceScreen ${f1(P('ConeTraceScreen'))} → ${f1(passOf(pinned, 'ConeTraceScreen'))} ms，PostFilterPass ${f1(P('PostFilterPass'))} → ${f1(passOf(pinned, 'PostFilterPass'))} ms；NPU 的时间几乎一样（${f1(S.npu)} → ${f1(pinned.split.npu)} ms）。同样的 GPU 工作，系统默认调频下要多花 ${f1(S.gpu - pinned.split.gpu)} ms。一个可能的原因是 GPU 在一帧里有 ${pct(W0.mean - S.gpu, W0.mean)} 的时间在等 CPU 和 NPU，系统按整体负载给频率；这一点没有验证。`,
   s: META.governorAdvice || `向系统申请性能模式。`});
 if (STALL) finds.push({v: R.stall.mean, t: `驱动在绑定 ConeTraceScreen 的管线时卡住`, g: `平均每帧 ${f1(R.stall.mean)} ms`, alarm: true,
@@ -422,38 +768,46 @@ if (S.gpu_npu < 0.5 * npuBusy) finds.push({v: npuAlone, t: `NPU 工作时 GPU �
   p: `NPU 每帧忙 ${f1(npuBusy)} ms，和 GPU 重叠的只有 ${f1(S.gpu_npu)} ms。训练（${f1(trainNpu)} ms）旁边只有 DiffuseLookup（${f1(dlNow)} ms），其余时间 GPU 无事可做；推理的 ${f1(inferNpu)} ms 也是；反过来，网格编码的 ${f1(P(GRID))} ms 里 NPU 空着。`,
   s: `训练只依赖 LHS 批，与簇复用没有数据关系：把簇复用那一次提交（ConeTraceScreen、ClusterSpatialReuse 等，GPU ${f1(clusterGpu)} ms）放到训练旁边，最多藏住 ${f1(Math.min(trainNpu, clusterGpu))} ms。` +
      (inferGroups > 1 ? `推理窗口做成流水，后一个窗口的编码与前一个窗口的 NPU 推理同时进行。` : `推理现在是一个窗口、${times(inferRow[3])}运行（每个 tile 一次，${f1(inferRow[2])} ms）：把网格编码按 tile 拆成几次提交，后一个 tile 的编码就能和前一个 tile 的推理同时进行，最多藏住约 ${f1(inferNpu - inferRow[2])} ms。`) + `两条都还没有试。`});
-else finds.push({v: npuAlone, t: `NPU 单独在忙的时间`, g: `还剩约 ${f1(npuAlone)} ms`,
+else if (npuAlone >= 1.5 && R.npuAlone && R.npuAlone.train > R.npuAlone.infer) finds.push({v: trainWait, t: `NPU 训练比旁边的 GPU 工作长`, g: `GPU 每帧空等 ${f1(trainWait)} ms`,
+  p: `训练一次 ${f1(npuRow(R, 'training')[2])} ms，它旁边的簇复用和查表只有 ${f1(clusterGpu)} ms。后面的网格梯度要用训练算出的梯度，所以 GPU 做完以后空等 ${f1(trainWait)} ms：其中 ${f1(R.npuAlone.train)} ms 是 NPU 还在算，其余 ${f1(trainWait - R.npuAlone.train)} ms 是接力，CPU 取回梯度、录制、提交，GPU 再从空闲里启动。GPU 一帧里空着的 ${f1(W0.mean - S.gpu)} ms 几乎都在这里。`,
+  s: `在训练旁边再放一段不依赖梯度的 GPU 工作。下一帧开头那组 pass（G-buffer、训练批）就不依赖，现在整组放在最后一个推理 tile 旁边，可以拆出约 ${f1(trainWait)} ms 挪过来；代价是下一帧的相机输入要读得更早。没有试过。`});
+else if (npuAlone >= 1.5) finds.push({v: npuAlone, t: `NPU 单独在忙的时间`, g: `还剩约 ${f1(npuAlone)} ms`,
   p: `NPU 每帧忙 ${f1(npuBusy)} ms，其中 ${f1(S.gpu_npu)} ms GPU 也在干活：训练（${f1(trainNpu)} ms）在簇复用旁边，前面几个 tile 的推理在后一个 tile 的网格编码旁边。剩下的主要是最后一个 tile 的推理（一次 ${f1(inferRow[2])} ms），这时这一帧里已经没有不依赖它的 GPU 工作。`,
   s: `帧内能并行的已经并行了。再往下要跨帧：最后一个 tile 推理时让 GPU 先画下一帧的 G-buffer；改动大，没有试过。`});
 const rhsEncode = R.passes.some(p => p[0] === 'grid lookups to tiles (rhs)');
-finds.push({v: syncLoss, t: `每帧等 GPU ${Number(R.sync.perFrame)} 次`, g: `约 ${f1(syncLoss)} ms`,
+if (syncLoss >= 1) finds.push({v: syncLoss, t: `每帧等 GPU ${Number(R.sync.perFrame)} 次`, g: `约 ${f1(syncLoss)} ms`,
   p: `每次等待在 GPU 干活的时间之外多等 ${f1(R.sync.latency)} ms（GPU 启动和唤醒 CPU 的延迟）；三者都在等的时间每帧 ${f1(S.idle)} ms。` +
      (rhsEncode ? `其中“RHS 推理输入编码”在本配置里是 0 行、GPU 时间 ${f1(P('grid lookups to tiles (rhs)'))} ms，却仍有一次完整的同步。` : ''),
   s: rhsEncode ? `合并不需要主机读回的相邻段；空批次跳过整次提交；GPU 和 NPU 之间用 VkEvent 接力，主机只在必须读计数的地方等。` :
      `剩下的等待里，把 tile 交给 NPU 的几次（训练一次，推理每个 tile 一次）和出图那一次，按数据依赖都得等；还有一次是主机读镜面像素数、用它决定簇复用几个 pass 的 dispatch 大小，改成间接 dispatch 可以去掉，没有试过。`});
 const drawRec = rec.GBufferRaster || 0;
-if (META.cullFixed) finds.push({v: drawRec, t: `CPU 每帧重新录制 G-buffer 的绘制命令`, g: `约 ${f1(drawRec)} ms`,
+if (OVERLAP) {}
+else if (META.cullFixed) finds.push({v: drawRec, t: `CPU 每帧重新录制 G-buffer 的绘制命令`, g: `约 ${f1(drawRec)} ms`,
   p: `录制 G-buffer 绘制平均 ${f1(drawRec)} ms，这段时间 GPU 和 NPU 都还没开始干活。${META.cullFixed}剩下的是循环里对视野内的每个物体发一次绘制命令（bathroom 852 个物体里的 851 个），没有再细分。`,
   s: `场景不动时每帧发的绘制命令完全一样：可以录一次重复用（二级命令缓冲），或者合并成一次间接多重绘制；都没有试过。`});
 else finds.push({v: drawRec, t: `CPU 视锥剔除读的是未缓存的显存`, g: `约 ${f1(drawRec)} ms`,
   p: `录制 G-buffer 绘制平均 ${f1(drawRec)} ms：对 852 个物体做剔除时，每个包围盒的 8 个角都从映射的 uniform 缓冲里读 16 个相机矩阵元素（映射的显存对 CPU 读很慢）。在 PC 上验证过：先把矩阵拷到栈上，同一循环从 67 ms 降到 0.06 ms，剔除结果不变（851 / 852 个物体）。手机上测到的是这一步的耗时，改动的效果还没在手机上测。`,
   s: `Bake::draw 开头把 viewProj() 拷成局部数组再剔除，一行改动。`});
 const presentCost = (R.cpuNamed['vkAcquireNextImageKHR'] || 0) + (R.cpuNamed['vkQueuePresentKHR'] || 0) + P('Display: tone mapping to 8 bits') + P('copy to the swapchain image') + R.sync.latency;
-finds.push({v: presentCost, t: `呈现在关键路径上`, g: `约 ${f1(presentCost)} ms`,
+if (!OVERLAP) finds.push({v: presentCost, t: `呈现在关键路径上`, g: `约 ${f1(presentCost)} ms`,
   p: `取图像 ${f1(R.cpuNamed['vkAcquireNextImageKHR'] || 0)} ms，色调映射和拷贝 ${f1(P('Display: tone mapping to 8 bits') + P('copy to the swapchain image'))} ms 加一次同步，vkQueuePresentKHR ${f1(R.cpuNamed['vkQueuePresentKHR'] || 0)} ms，都排在下一帧开始之前。`,
   s: `Display 的提交用信号量串到 present，不在主机上等它的 fence，下一帧的录制可以马上开始。`});
+if (META.moveFind) finds.push(META.moveFind);   // measured apart, with the camera moving
 finds.sort((a, b) => b.v - a.v);
+const dearest = R.passes.slice(0, 6).map(([n, v]) => `${passName(n)} ${f1(v)} ms${n === 'SampleRHS' ? '（RHS 路径：光线、镜面反弹、查烘焙表）' : ''}`).join('，');
 finds.push({t: `最贵的几个 GPU pass`, g: `GPU 合计 ${f1(S.gpu)} ms`,
-  p: `SampleRHS ${f1(P('SampleRHS'))} ms（RHS 路径：光线、镜面反弹、查烘焙表）${dlNow >= 3 ? `，DiffuseLookup ${f1(dlNow)} ms` : ''}，网格编码 ${f1(P(GRID))} ms，ConeTraceScreen ${f1(P('ConeTraceScreen'))} ms，PostFilterPass ${f1(P('PostFilterPass'))} ms，ClusterSpatialReuse ${f1(P('ClusterSpatialReuse'))} ms，网格梯度 ${f1(P('grid gradients (lhs)'))} ms。这一条不知道能省多少，所以排在最后。`,
+  p: `${dearest}。${GPU_BOUND ? 'GPU 现在整帧都在干活，NPU 和 CPU 的工作都藏在它旁边，所以帧时间要再短，只能让这些 pass 本身变快或者变少。' : '这一条不知道能省多少，所以排在最后。'}`,
   s: `这几项要用关键帧抓帧（计数器）分别定性：是等内存、算力还是光追单元，再决定改法。`});
 $('find').innerHTML = finds.map(f => `<li><h3>${esc(f.t)} <span class="gain ${f.alarm ? 'alarm' : ''}">${esc(f.g)}</span></h3><p>${esc(f.p)}</p><p><b>建议：</b>${esc(f.s)}</p></li>`).join('');
 
 // ---- Tables.
 const maxPass = R.passes.length ? R.passes[0][1] : 1;
-$('tGpu').innerHTML = '<thead><tr><th>pass</th><th>阶段</th><th class="n">每帧 ms</th><th class="n">次数</th><th class="n">占帧</th></tr></thead><tbody>' +
-  R.passes.filter(p => p[1] >= 0.1).map(([n, v, c, ph]) => `<tr><td><code>${esc(n)}</code><div class="bar" style="width:${(100 * v / maxPass).toFixed(1)}%"></div></td><td>${esc(phaseTitle[ph] || '')}</td><td class="n">${f1(v)}</td><td class="n">${c}</td><td class="n">${pct(v, W0.mean)}</td></tr>`).join('') + '</tbody>';
-$('tNpu').innerHTML = '<thead><tr><th>运行</th><th class="n">每帧 ms</th><th class="n">每次 ms</th><th class="n">每帧次数</th></tr></thead><tbody>' +
-  R.npu.map(([n, v, per, cnt]) => `<tr><td>${esc(n.replace('(forward + backward)', '（前向 + 反向）').replace('training', '训练').replace('inference', '推理'))}</td><td class="n">${f1(v)}</td><td class="n">${f1(per)}</td><td class="n">${cnt}</td></tr>`).join('') + '</tbody>';
+const phoneCells = (v, o) => PHONE ? `<td class="n">${o ? f1(o) : '–'}</td><td class="n">${o ? `×${(v / o).toFixed(2)}` : ''}</td>` : '';
+const phoneHead = PHONE ? `<th class="n">${esc(OTHER)}</th><th class="n">比值</th>` : '';
+$('tGpu').innerHTML = `<thead><tr><th>pass</th><th>阶段</th><th class="n">${PHONE ? esc(THIS) : '每帧 ms'}</th>${phoneHead}<th class="n">次数</th><th class="n">占帧</th></tr></thead><tbody>` +
+  R.passes.filter(p => p[1] >= 0.1).map(([n, v, c, ph]) => `<tr><td><code>${esc(n)}</code><div class="bar" style="width:${(100 * v / maxPass).toFixed(1)}%"></div></td><td>${esc(phaseTitle[ph] || ph)}</td><td class="n">${f1(v)}</td>${phoneCells(v, PHONE && passOf(PHONE, n))}<td class="n">${c}</td><td class="n">${pct(v, W0.mean)}</td></tr>`).join('') + '</tbody>';
+$('tNpu').innerHTML = `<thead><tr><th>运行</th><th class="n">每帧 ms</th><th class="n">每次 ms</th>${PHONE ? `<th class="n">${esc(OTHER)} 每次</th><th class="n">比值</th>` : ''}<th class="n">每帧次数</th></tr></thead><tbody>` +
+  R.npu.map(([n, v, per, cnt]) => `<tr><td>${esc(n.replace('(forward + backward)', '（前向 + 反向）').replace('training', '训练').replace('inference', '推理'))}</td><td class="n">${f1(v)}</td><td class="n">${f1(per)}</td>${phoneCells(per, PHONE && (PHONE.npu.find(x => x[0] === n) || [0, 0, 0])[2])}<td class="n">${cnt}</td></tr>`).join('') + '</tbody>';
 const ck = R.cpuKinds, cpuRows = [
   ['等待 GPU（fence）', ck['wait-gpu']], ['等待 NPU（RunSync）', ck['wait-npu']], [STALL ? '录制命令（含驱动卡顿）' : '录制命令', ck['record']],
   ['其中 ConeTraceScreen', rec.ConeTraceScreen || 0], ['其中 GBufferRaster（剔除、发绘制命令）', rec.GBufferRaster || 0], ['其中 ClusterSpatialReuse', rec.ClusterSpatialReuse || 0],
@@ -463,7 +817,7 @@ const ck = R.cpuKinds, cpuRows = [
 $('tCpu').innerHTML = '<thead><tr><th>CPU 在做什么</th><th class="n">每帧 ms</th></tr></thead><tbody>' + cpuRows.filter(r => r[1] !== undefined).map(([l, v]) => `<tr><td${l.startsWith('其中') ? ' style="padding-left:1.4em;color:var(--mute)"' : ''}>${esc(l)}</td><td class="n">${f1(v || 0)}</td></tr>`).join('') + '</tbody>';
 const method = [
   `手机运行时加了一个默认关闭的时间线记录（ohos/replay/replay_timeline.h），app 用 --timeline=${R.first}:${R.frames} 打开，只记录这 ${R.frames} 帧；记录期间每 30 帧的平均帧时间与记录前后相同（差在 ±2 ms 的噪声里），记录本身的开销可以忽略。`,
-  `GPU：每个命令缓冲开头一个时间戳，每个 pass 结束一个（每次 dispatch 后都有全屏障，所以一段就是这个 pass 的 GPU 时间，含屏障）。时间戳 ${R.period} ns 一格。GPU 时钟按“命令缓冲不可能在提交开始前开始、也不可能在 CPU 看到 fence 之后结束”对齐到 CPU 时钟，每帧可对齐窗口中位数 ${R.windowUs} µs，取中点。`,
+  `GPU：每个命令缓冲开头一个时间戳，每个 pass 结束一个（每次 dispatch 后都有全屏障，所以一段就是这个 pass 的 GPU 时间，含屏障）。时间戳 ${R.period} ns 一格。GPU 时钟按“命令缓冲不可能在提交开始前开始、也不可能在 CPU 看到 fence 之后结束”对齐到 CPU 时钟，` + (R.clock === 'line' ? `整段录制共用一条直线（一个偏移加一个漂移），它同时满足所有命令缓冲的约束，剩下的窗口宽 ${Math.round(R.windowUs)} µs，取中点。` : `每帧可对齐窗口中位数 ${R.windowUs} µs，取中点。`),
   `NPU：每次 OH_NNExecutor_RunSync 的墙钟时间，包括驱动往返；NNRt 不报告 NPU 内部的忙碌时间，所以 NPU 的真实计算时间可能更短。`,
   `CPU：渲染线程上的各段用 steady_clock 记录（录制每个 pass、提交、等待、Adam、呈现调用、面板）；没被标记的空隙算作运行时的其他主机工作。`,
   `“帧时间”是从一帧开始处理面板输入到下一帧开始的墙钟时间，比 app 面板显示的帧时间多出录制命令和呈现等 CPU 时间。`,
