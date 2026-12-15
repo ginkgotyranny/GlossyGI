@@ -1729,6 +1729,239 @@ timeline page had named for the culling was the whole recording of the draws: re
 1.9 ms of it, and the 2.3 ms left is the loop's draw commands, 851 of them, recorded anew every frame
 (not looked at further). Scratch: `ohos/_build/s11` (`record6.sh`, `runs6`, `hap/`).
 
+### Frames that overlap (2026-12-11)
+
+Inside a frame the GPU, the NPU and the CPU already worked side by side, but one frame followed the
+other: the app waited for its display pass before the present, and the next frame began when the GPU had
+nothing left. At that boundary the GPU idled through the last NPU tile (3.6 ms) and through the host's
+work at a frame's start (the present, the panel, recording the G-buffer's draws). Two settings, both on by
+default, both on top of `fewerSubmits`:
+
+- **`frameOverlap`** (the first tier): the app submits its display pass and presents without waiting for
+  it (the present waits on the pass's semaphore), and the runtime does not wait at a frame's start for
+  what the frame before left (`Runtime::tailCarried`, `Presenter::present(display, wait)` / `finish`). The
+  frame's last passes (outputs to rows, ResolvePass, the post filters, the previous-frame copies) and the
+  display pass run while the host prepares the next frame. Allowed where those passes bind nothing of the
+  scene, which the next frame's start writes (`scenePasses`, `groupReadsScene`); a call whose uniform
+  block the carried passes still use, or a kept command buffer that is still on the GPU, is waited for
+  first (`beforeCall`, `record`).
+- **`earlyNextFrame`** (the second tier): when the last window's encodes are submitted, the runtime asks
+  the caller for the next frame's input (`Runtime::frame(seconds, leaveTail, nextFrame)`), updates the
+  scene, records the next frame's passes up to the first step that needs the host (`waitsForHost`: in
+  the baked mode everything before `readcounts render`, i.e. the G-buffer, the training samples, the RHS
+  paths and the LHS batch) and submits them behind the encodes, ahead of this frame's own last passes
+  (`startNext`, `runProgram(from, early)`). The GPU then runs them while the last tile is inferred. What
+  both frames would use at once gets a second instance, made at the first use (`Bake::makeTwins`: in
+  bathroom six G-buffer textures and five render batch buffers, 25.5 MB), with descriptor sets and a
+  framebuffer of their own; a frame uses the instance of its parity (`Bake::twin`), and so do the
+  runtime's own passes on them (prefix sums, the outputs' rows, the previous-frame copies) and the
+  caller's display pass (`Runtime::outputImage`). The runtime refuses, with a line that says why, a bake
+  in which the two frames share something that cannot have a second instance.
+
+Order on the GPU's queue in the steady state: G-buffer and training batch of N+1, last passes of N,
+display of N, training inputs of N+1, cluster passes, grid optimizers, the encodes, G-buffer of N+2, ...
+
+**What it costs.** With the second tier a frame's picture is shown later by about the time of the next
+frame's first passes (20 ms in bathroom), and the next frame's camera is read that much earlier; 22-26 MB
+for the second instances; and it is not used while the scene's geometry moves (the acceleration
+structure is rebuilt in the scene's update and waited for): such a frame has the first tier only. A
+setting changed in the panel reaches the frame after the one already started.
+
+**Checked.** PC replayer (`ncr_replay --overlap` runs frames as the app does), five bakes, frames one
+after the other against the first tier and against both, two runs of the latter as the noise floor:
+`trained.ckpt` identical to the byte in all, `schedule.txt` equal, the final image 52.5-63.5 dB where two
+runs are 53.0-63.9 dB. The app at frame 60 (the saved frame starts no next one): `trained.ckpt`
+identical, image 66.7-68.9 dB against 67.4-68.0 dB. Switching scenes in the running app (four switches, a
+variant with moving geometry among them): no error.
+
+**Measured** in the app on the Mate 80 Pro, bathroom `static-dgi` 640x360, the frame timeline of frames
+120-419, order off, first tier, both, both, first tier, off, then both with the frequencies pinned:
+
+| | frame (median) | GPU busy | CPU alone | all waiting | NPU alone | GPU frequency (sampled) |
+|---|---|---|---|---|---|---|
+| frames one after the other | 76.6 / 77.0 ms | 62.2 / 62.3 ms | 8.3 / 8.6 ms | 2.5 / 2.6 ms | 3.6 ms | 769 / 784 MHz |
+| `frameOverlap` | 67.2 / 67.3 ms | 59.0 / 59.2 ms | 3.7 / 3.9 ms | 1.2 ms | 3.5 ms | 850 / 874 MHz |
+| **`frameOverlap` + `earlyNextFrame`** | **57.5 / 57.5 ms** | 57.1 ms | 0.2-0.3 ms | 0.1 ms | 0.0 ms | 933 / 932 MHz |
+| both, frequencies pinned | 57.4 ms | 57.1 ms | 0.4 ms | 0.1 ms | 0.0 ms | 933 MHz |
+
+The GPU is at work for 57.1 of a frame's 57.5 ms, and the governor gives it the top frequency by itself:
+pinning changes nothing any more. The app's own log, wall time loop to loop: about 77 -> 66-70 -> 57.5 ms.
+Other bakes, one run each, the log's wall time at frames 61-150, off -> on: bathroom `static` (network;
+the early part ends at the RHS batch's inference there) 193 -> 167 ms, sponza `anim-dgi` (the camera
+moves) 95 -> 78 ms, living-room-2 `anim-dgi` 113 -> 100 ms, cornell-box `anim` (geometry moves: first tier
+only) 164 -> 159 ms. The thermal zone reads about 60 C after a recording with both tiers (55 C without).
+
+**The frame's time is the GPU's time now, on this phone** (not on the Mate 90 Pro Max, next section). What
+the NPU and the CPU do is hidden beside it, so a shorter frame needs GPU passes that are faster or fewer (SampleRHS 11.4 ms, the render encode 13.5 ms,
+ConeTraceScreen 5.7 ms, ...).
+
+**The timeline recorder follows a command buffer across frames** (`replay_timeline.h`: two query pools
+in turn, a command buffer is listed in the frame the host closed it in, with the runtime's frame its
+passes belong to), and `timeline_analysis.py` puts the GPU's segments on the host clock before it cuts
+them at the frames' boundaries. The app's log has the loop's wall time (`wall`), and its panel shows that:
+with overlapping frames the waits inside a frame no longer add up to a frame. Scratch:
+`ohos/_build/s11` (`record8.sh` / `runs8` are the table, `record7.sh` / `runs7` the same by the log's wall
+time, `pc/verify3.sh`, `verify_app4.sh`, `others3.sh`).
+
+### The same flow on the Mate 90 Pro Max (2026-12-11, measurements only, nothing changed)
+
+Every timeline before this one is from the Mate 80 Pro (Kirin 9030 Pro, Maleoon 935). The same package and
+the same bake on the Mate 90 Pro Max (Kirin 9050 Pro, Maleoon 955), bathroom `static-dgi` 640x360, 300
+frames each, two runs where two numbers are given:
+
+| | frame (median) | GPU busy | NPU busy | both at once | NPU alone | CPU alone | all waiting | GPU frequency (sampled) |
+|---|---|---|---|---|---|---|---|---|
+| **Mate 90 Pro Max, defaults** | **50.2 / 50.3 ms** | 43.9 / 44.0 | 20.4 / 20.7 | 16.0 / 16.2 | 4.4 / 4.6 | 1.9 / 1.8 | 0.0 | 856 MHz |
+| ... GPU and DDR pinned | 46.8 ms | 39.8 | 20.3 | 15.0 | 5.2 | 1.8 | 0.0 | 1056 MHz |
+| ... `frameOverlap:0` | 78.9 / 78.5 ms | 60.3 / 60.3 | 20.7 / 20.6 | 14.2 / 14.1 | 6.5 | 10.0 / 9.8 | 2.2 / 2.3 | 511 / 516 MHz |
+| **Mate 80 Pro, defaults** | **57.5 / 57.5 ms** | 57.2 / 57.2 | 18.4 / 18.5 | 18.4 / 18.5 | 0.0 | 0.2 / 0.3 | 0.0 | 933 / 932 MHz |
+| ... GPU and DDR pinned | 57.4 ms | 57.2 | 18.4 | 18.4 | 0.0 | 0.4 | 0.0 | 933 MHz |
+| ... `frameOverlap:0` | 77.0 / 76.6 ms | 62.3 / 62.2 | 18.2 / 18.2 | 14.6 / 14.6 | 3.6 | 8.7 / 8.4 | 2.5 / 2.4 | 784 / 769 MHz |
+
+| pass, ms a frame | Mate 80 Pro | Mate 90 Pro Max | ... pinned |
+|---|---|---|---|
+| grid lookups to tiles (render), both tiles | 13.5 | 7.8 | 7.3 |
+| SampleRHS | 11.5 | 11.4 | 9.6 |
+| ConeTraceScreen | 5.7 | 4.3 | 4.0 |
+| ClusterSpatialReuse | 3.7 | 2.6 | 2.6 |
+| PostFilterPass | 3.6 | 2.2 | 1.9 |
+| grid gradients | 2.4 | 1.8 | 1.5 |
+| GBufferRaster | 2.2 | 1.8 | 1.5 |
+| ConeTrace | 1.8 | 1.8 | 1.4 |
+| the two grid optimizers | 3.5 | 2.8 | 2.8 |
+| training inputs and targets | 1.2 | 0.6 | 0.6 |
+| all 38 passes of a frame | 57.3 | 43.9 | 39.8 |
+| NPU: one training run, 8,192 samples | 9.9 | 12.6 | 12.9 |
+| NPU: one inference tile | 4.2 | 3.9 | 3.7 |
+
+**On this phone the frame waits for the NPU's training.** The cluster passes beside it shrank from 11.6 to
+8.6 ms and the training run grew from 9.9 to 12.6 ms (the NPU sat at its top frequency, 1250 MHz, all the
+time), so the GPU has nothing to do for 6.2 ms between the cluster passes and the grid gradients: 4.4 ms
+while the NPU still computes, 1.8 ms of hand-over after it (0.7 ms until the CPU has fetched the weight
+gradients, recorded and submitted, the rest until the idle GPU starts). That one gap is all but 0.1 ms of
+the GPU's idle time in a frame. Work that does not need the gradients would fill it: the next frame's
+first passes do not, and stand whole beside the last inference tile now; moving some 6 ms of them up
+would have that frame's camera read earlier still. Not tried.
+
+**SampleRHS and ConeTrace, the two ray passes of the training batch, are no faster than on the Mate 80
+Pro** under the governor, which gives this GPU 856 of 1056 MHz; they follow the clock (pinned 9.6 and
+1.4 ms), as PostFilterPass, GBufferRaster and the grid gradients do, while ClusterSpatialReuse, the encodes
+and the optimizers hardly move with it. Without the frame overlap the phone is no faster than the Mate 80
+Pro at all: its GPU then idles a quarter of the frame and is given half its top frequency.
+
+**Checked.** The app at frame 60 on this phone, overlap off and on, two runs each: `trained.ckpt` identical
+to the byte in all four, images 63.8-67.0 dB apart; against the Mate 80 Pro's frame 60 the image is 52 dB,
+the mean brightness within 0.1%.
+
+**Recording on this phone.** The app spends 55-58 s creating its pipelines at every launch (11 s on the
+Mate 80 Pro), and for 12-15 s after the first frame the host's submits and the work around them cost
+about 5 ms a frame instead of 2, so the runs above are frames 400-699 (`--timeline=400:300`, the app left
+running for 120 s; with `frameOverlap:0` 140 s); frames 120-419, recorded first, give 50.5 and 51.3 ms and the same
+pass times. `thermal_zone0` reads only round numbers here: use `thermal_zone1` (board: 31-35 C before a run,
+41-51 C after). Scripts, recordings and logs: `ohos/_build/s13`.
+
+**The analysis aligns the two clocks with one line now** (`timeline_analysis.py`, `clock_line`): an offset and
+a drift for the whole recording that satisfy every command buffer's bounds at once (not started before its
+submit, not ended after its fence was seen), a window of 0.26-0.36 ms in all ten runs above. Aligned frame
+by frame, as before, the window is 1 to 1.5 ms when frames overlap, because the queue is never empty and
+few submits start at once, and its middle put the GPU's work 0.55 ms too early on the Maleoon 955 and
+0.2 ms on the 935. Pass times do not depend on it; "both at once", "NPU alone" and "CPU alone" of earlier
+sections do, by a few tenths of a millisecond. `timeline_chart.py` takes a second phone's runs (`"phones"` and
+the roles `phone...`), gives both phones' times in the flowchart and the tables, and marks where the GPU
+has nothing to do.
+
+### Two GPU passes looked into (2026-12-11, measurements only, nothing changed)
+
+**ClusterSpatialReuse while the camera moves.** sponza `anim-dgi` in the app, the camera on its path
+against the camera still (`--set=cameraAnimated:0`), 300-frame timelines: a frame 60.5 -> 81.7 ms, and it
+is this one pass, 2.4 -> 28.5 ms (ConeTraceScreen 5.9 -> 6.7 ms, everything else the same or a little
+less). The pass gathers clusters from five neighbours for every specular pixel whose mixture is not
+locked (32 observations) and skips the gather for a locked one. Under a still camera every pixel locks
+within some tens of frames; reprojection under a moving camera keeps them unlocked. The same shows at
+the start of a run with a still camera: the cluster passes' group takes 70 ms at frame 1, 56 ms at
+frame 30 and 18 ms from frame 60 on. The next section takes the pass apart. Scratch: `ohos/_build/s12`
+(`cam.sh`).
+
+**The render batch's encode ("grid lookups to tiles")**, bathroom `static-dgi`, 130,775 specular samples
+in two tiles, the phone's replayer with `--per-pass`, frequencies pinned, the pass's shader swapped for
+variants (`ohos/_build/s12/encode`: `bench.sh`, the variants' sources):
+
+| variant | time |
+|---|---|
+| the pass as it is | 13.7 ms |
+| no cluster grid lookups / no primary grid lookups | 11.0 / 11.6 ms |
+| every sample looks up one position (same reads and arithmetic, cached cells) | 9.2 ms |
+| no grid reads at all (the copy and all 64 tile writes stay) | 9.1 ms |
+| read a sample's 64 values, write once | 3.4 ms |
+| one write a sample, nothing read (the floor: the submit) | 1.1 ms |
+
+So of 12.6 ms beyond the floor, **8.0 ms is not the grids at all**: it is moving each sample's 64 values
+from its row into the NPU's channel-planar tile (8.4 million 16-bit stores; reading the rows is at most
+2.3 ms of it). The grid lookups are 4.6 ms (cluster grid 2.7, primary 2.1), and that is cache misses in
+the two tables (5.4 and 8.7 MB, 112 entries read per sample): the same lookups in cached cells cost
+0.15 ms. Two other ways to write the same values were slower: row-wise next to each other 35.5 ms against
+15.9 ms for the planar copy of all 64, and four samples a thread with one 8-byte store per channel
+19.5 ms. Why a store costs what it does on this GPU is not found.
+
+### A moving camera, and the frames after it stops (2026-12-12, measurements; the flow is unchanged)
+
+On the Mate 90 Pro Max the app fell below 10 fps when the camera was moved by hand. Measured in bathroom
+`static-dgi`, 640x360, two views: the scene's own, and one in front of the sink cabinet, where 81% of the
+pixels are glossy (the views one walks into have more of them than the scene's own: the hand session's log
+has three NPU tiles in nearly every frame). Frame medians over 300 frames, still and moving recorded twice
+in alternation:
+
+| view | camera | frame | ClusterSpatialReuse | ConeTraceScreen | the other GPU passes |
+|---|---|---|---|---|---|
+| sink cabinet, 81% glossy | still | 50.1 / 50.1 ms | 3.6 | 5.8 | 36.0 |
+| | moving | **99.1 / 99.2 ms** | **55.0** | 8.4 | 35.4 |
+| | the 32 frames after the stop | **112.6 ms** | 46.7 | **26.9** | 35.0 |
+| the scene's own, 53-57% | still | 50.6 / 50.2 ms | 2.6 | 4.2 | 37.0 |
+| | moving | 75.9 / 76.2 ms | 36.6 | 6.8 | 32.1 |
+| | the 31 frames after the stop | 88.7 ms | 35.0 | 20.0 | 32.4 |
+
+**Moving.** `ClusterReproject` caps every pixel's observations at `motionMemory` (4) in any frame whose view
+matrix differs from the last one's, so no pixel is locked (32) and every glossy pixel gathers from five
+neighbours: 293 to 307 ns a pixel (medians) at every share of glossy pixels from 5% to 84%, against 19 ns
+for a locked one, so the glossy share of the view decides how slow a moving frame is. The first moving frame already costs it, and the speed does not matter (2.7 and 40 degrees a
+second: 99.5 and 97.9 ms).
+
+**After the stop** the mixtures need 28 more observations, one a frame, so the gather goes on for about 30
+frames (3 to 4 s), and these frames are longer than the moving ones: the depth bank of the Rolling mode is
+primed again, and for its smooth takeover (`smoothTakeover`) ConeTraceScreen fits a partial mixture for every
+pixel in every one of them.
+
+**The pass taken apart** (sink cabinet, moving, 120 frames each, one uniform changed at a time):
+
+| | frame | ClusterSpatialReuse | per glossy pixel |
+|---|---|---|---|
+| as it is, five taps (twice) | 98.8 / 98.9 ms | 55.1 / 55.0 ms | 294 ns |
+| three taps | 80.7 ms | 37.0 ms | 197 ns |
+| two taps | 72.1 ms | 27.5 ms | 147 ns |
+| one tap | 61.8 ms | 18.0 ms | 96 ns |
+| no gather (`enableSpatialReuse` 0) | 52.0 ms | 7.2 ms | 38 ns |
+| five taps, `maxGatherRadius` 1 | 93.6 ms | 49.6 ms | 264 ns |
+| no limit on far weights (`motionFarWeightStrength` 0) | 98.6 ms | 54.4 ms | 289 ns |
+
+A tap costs 9 to 11 ms at 188,000 glossy pixels, and nearly as much when the taps are the pixel's own
+neighbours, so it is the work of a tap (the reads and the arithmetic) and not cache misses. Without the
+smooth takeover (`smoothTakeover` 0 in both passes) the frames after the stop go from 119.0 / 119.8 to 97.2 /
+96.9 ms; with two taps as well, moving 71.7 ms, after the stop 69.7 ms, and they last 2.2 instead of 3.7 s.
+**None of this is in the code: both change the picture, and the picture quality has not been looked at.**
+
+**For recordings** the app takes `--camera=<position>,<target>`, `--camera-sway=<yaw>,<right>,<forward>,<period>[,<first
+frame>[,<frames>]]` (the camera swings about the starting view at constant speed, its place a function of time
+alone) and `--uniform=<pass>.<member>:<value>` (also `ncr_replay --uniform`: a uniform that wins over the
+bake's and the runtime's). The log gives the glossy pixels and the camera with every frame it lists, and the
+timeline file the glossy pixels and whether the view changed, per frame. The trained weights are identical
+to the byte with and without these changes (PC, 31 frames with `--overlap`). `timeline_chart.py`: `"moves"` in the
+meta file makes the page's section on a moving camera, and the entry marked `"main"` (the view of the page's own
+run) gives the main flowchart its column of moving times; a flowchart now averages every item's place and
+length over all frames that hold the same work and makes the steps from that, instead of taking only the
+frames whose steps come in the same order. Scripts and recordings: `ohos/_build/s14` (`record.sh`, `parts.sh`,
+`stop.sh`; `lib.sh` holds a lock: two recording scripts on one phone stop each other's app and bring back
+each other's files, which spoiled two runs here before they were made again).
+
 ## Stages
 
 1. Device probes (done).

@@ -119,7 +119,11 @@ started from the home screen the app has none and uses the defaults.
 | `--dt=<seconds>` | the clock | animation time per frame, for runs that must repeat exactly |
 | `--networks=npu\|tiles` | `npu` | `tiles` runs the MLPs on the CPU (for comparisons) |
 | `--model=bake\|<path>` | `bake` | the model at the start of the baked frame, or a checkpoint |
-| `--train-tile=<n>` | 4096 | samples per training graph; the HAP holds the 4,096 graphs (`sync_assets.py --train-tile`) |
+| `--train-tile=<n>` | 8192 | samples per training graph; the HAP must hold the graphs of that size (`sync_assets.py --train-tile`) |
+| `--camera=<x,y,z>,<x,y,z>` | the scene's view | position and target of the view to start from; the log gives the current one with every frame it lists |
+| `--camera-sway=<yaw>,<right>,<forward>,<period>[,<first frame>[,<frames>]]` | | the camera swings about the starting view: degrees to either side, units along its own axes, seconds there and back; the same motion in every run |
+| `--uniform=<pass>.<member>:<value>[,...]` | | a pass's uniform in every frame, for experiments: `ClusterSpatialReuse.numTaps:2u` (`u`: an unsigned integer), `...maxGatherRadius:1.0` |
+| `--timeline=<first>:<count>` | | records what the CPU, the GPU and the NPU do in those frames to `<files>/out/timeline.json` (`ohos/tools/timeline_chart.py`) |
 | `--no-train`, `--copy-tiles`, `--cpu-prefix-sum` | | as for the replayer |
 | `--loss=<n>` | 0 | print the training loss every n frames |
 | `--log-every=<n>` | 30 | per-pass times in the log every n frames |
