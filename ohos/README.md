@@ -1962,6 +1962,72 @@ frames whose steps come in the same order. Scripts and recordings: `ohos/_build/
 `stop.sh`; `lib.sh` holds a lock: two recording scripts on one phone stop each other's app and bring back
 each other's files, which spoiled two runs here before they were made again).
 
+### Pass names in frame captures (2026-12-16)
+
+The user's request: FrameProfiler's captures of the app showed the passes without names. Every pass the
+runtime records is now a `VK_EXT_debug_utils` label around its commands (`vkCmdBeginDebugUtilsLabelEXT` /
+`vkCmdEndDebugUtilsLabelEXT`, `Device::labelPass` in `replay_vk.h`), which FrameProfiler and RenderDoc show
+as the name of every dispatch, draw, fill and copy under it, and the Vulkan objects have names
+(`vkSetDebugUtilsObjectNameEXT`, `Device::nameObject`). The Mate 90 Pro Max's Vulkan offers the extension
+without a capture layer (its implicit layers are `VK_LAYER_HUAWEI_iGraphics`, `VK_LAYER_HUAWEI_GameAware`,
+`VK_LAYER_OHOS_surface`; there is no `VK_EXT_debug_marker`; `ohos/_build/s16/vk_ext_check.cpp` lists them), so
+the labels are there in every run, captured or not. The log says `vulkan: pass labels and object names for
+frame captures on (VK_EXT_debug_utils)`; `NCR_DEBUG_LABELS=0` switches them off (the replayer), the app's
+launch argument `--labels=0` likewise. They change no command.
+
+- **A call of a baked pass** is its pass and the ray batch it works on: `GBufferFinish (render)`,
+  `TrainSample (lhs)`, `SampleRHS (rhs)`, `CompactBatch (rhs)` and `CompactBatch (lhs)` (one pass, two calls),
+  `ConeTraceScreen (render)`, `ResolvePass (render)`, `PostFXAAPass` (a call without a batch). The render
+  window's passes add `, window k of n` when a frame has more than one window (the phone's bakes have one).
+  The G-buffer draw `GBufferRaster` has its two rounds inside it: `GBufferRaster: geometry without alpha test`
+  and `GBufferRaster: alpha-tested geometry` (only where the scene has such geometry).
+- **The runtime's own passes** have the timeline's names: `grid lookups to tiles (render), tile 0`,
+  `outputs to rows (render)`, `training inputs and targets (lhs)`, `grid gradients (lhs)`,
+  `optimizer (primary grid)`, `prefix sum (render, spec)`, `clear counts (render)`, `clear ray-budget counters`,
+  `previous-frame copies`, `DiffuseLookup (beside the networks)` (the lookup in its own command buffer beside
+  the NPU; in the frame's own command buffer it is `DiffuseLookup`), `TLAS rebuild` (a scene whose objects
+  move), and in the app `Display: tone mapping to 8 bits` and `copy to the swapchain image`. The timeline's
+  names are unchanged (a call's timeline name is its pass alone).
+- **One label level per pass, per command buffer**: a pass's label ends where the next pass of the same
+  command buffer begins, or before `vkEndCommandBuffer` (`Device::submit`, `submitAsync`, the app's present);
+  a kept command buffer begun again starts without one (`Device::labelsReset`). FrameProfiler's tools keep a
+  label stack per command buffer too (`fp_eid.py` of the `maleoon-perf-counters` skill).
+- **Object names**: every buffer and texture of the bake by its role or the shader variable it is first
+  bound to, with its id (`render.specIndex (buffer 16)`, `gPos (texture 2)`,
+  `gScene.materials.materialTextures[3] (texture 11)`), the second instances of the overlapping frames
+  (`..., second instance`), the uniform blocks (`gConeTraceScreen (uniforms of ConeTraceScreen, step 24)`), each
+  pass's pipeline (its name; `GBufferRaster (geometry without alpha test)` / `(alpha-tested geometry)`), the
+  render pass and framebuffers, the depth buffer, the acceleration structures, the runtime's own pipelines
+  (`EncodeSpec (runtime's own pass)`), the grids' buffers (`primary grid (master, fp32)`, `... (Adam first
+  moment)`), the NPU tiles (`render specular network input tiles`, `lhs specular training target tiles`), the
+  prefix sums' block sums and the kept command buffers (`group from ClusterReproject`).
+
+**Checked on the PC** (bathroom `static-dgi`, the same runtime code): a RenderDoc capture of replayed frame 2
+holds 900 GPU commands (851 draws, 41 dispatches, four fills, three copies, one render pass), every one under
+a pass label, in the frame's order, and 231 object names; the trained weights are identical to the byte with
+the labels on and off (four pairs of runs, three to six frames each), the pictures 58.3-58.5 dB apart either
+way, as two runs of one mode are (the cluster history's atomic counters); the PC replayer's frame times
+(660-1220 ms, the MLPs on the CPU) show no difference beyond their noise. **On the phone** (Mate 90 Pro
+Max, bathroom `static-dgi`, the app, later the same day): the log has the line above, no error; with
+`--labels=0` and with the labels, run in turn, a frame took 48.4 ms both times (the app's 30-frame averages,
+frames 300 on), so the labels cost nothing measurable and a capture with them times the passes as a run
+without. **That phone's GPU ran slowly that day, labels or not:** the governor (`gpu_scene_aware`) held it at
+its lowest step, 334 MHz, under full load, and since that boot (about 10 hours) it had never been above
+537 MHz (`/sys/class/devfreq/gpufreq/trans_stat`), where on 2026-12-11 it gave 856 MHz; a frame 48-51 ms and
+the loop 70-79 ms against 35 and 54 ms on 2026-12-15, SoC at 46-49 C, the status bar's performance-mode
+icon on. What holds it down was not found (the thermal service's dumps are for engineers only on this
+build). **The user then flashed the phone again** (system `NCH 6.0.0.611`, OpenHarmony 7.1.0.29; the flash
+removed every user app and its data, so the HAP was installed and the 25 bakes pushed again, 1,667 files
+checked by name and size): the governor gave 581-838 MHz under the same load (725 on average), the loop
+took 53.0 ms, as on 2026-12-15 (54 ms), the picture as then, no error, pipelines 7.7 s. Read `trans_stat`
+before measuring on that phone.
+
+**Capturing the PC replayer**: run under RenderDoc with `NCR_RENDERDOC_FRAME=N` (RenderDoc's own triggers
+need a present, which the replayer never makes): `NCR_RENDERDOC_FRAME=2 renderdoccmd capture -w -c <file>
+ncr_replay.exe <bake> bake <out> --frames 3`, then `renderdoccmd convert -f <file>.rdc -o <file>.zip.xml -c
+zip.xml` for the structured export. RenderDoc 1.47 writes `chunkIndex` where FrameProfiler's export writes
+`index`; the copy of `fp_eid.py` in `ohos/_build/s16` reads both. Scratch: `ohos/_build/s16`.
+
 ## Stages
 
 1. Device probes (done).

@@ -152,15 +152,53 @@ struct Device
     PFN_vkCmdBuildAccelerationStructuresKHR cmdBuildAS = nullptr;
     PFN_vkGetAccelerationStructureDeviceAddressKHR getASAddress = nullptr;
 
+    // Names for frame capture tools (FrameProfiler, RenderDoc): VK_EXT_debug_utils, which the phone's Vulkan
+    // offers without a capture layer (Mate 90 Pro Max, 2026-12-16). Every pass the runtime records is a label
+    // around its commands (labelPass), and pipelines, resources and kept command buffers have names
+    // (nameObject). Where the instance does not offer the extension, or with NCR_DEBUG_LABELS=0, all of it
+    // does nothing. Labels and names change no command.
+    PFN_vkCmdBeginDebugUtilsLabelEXT cmdBeginLabel = nullptr;
+    PFN_vkCmdEndDebugUtilsLabelEXT cmdEndLabel = nullptr;
+    PFN_vkSetDebugUtilsObjectNameEXT setObjectName = nullptr;
+    mutable std::set<VkCommandBuffer> labelled;   // command buffers whose current pass label is open
+
     void create(const DeviceOptions& options = DeviceOptions())
     {
         VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
         app.apiVersion = VK_API_VERSION_1_2;
+        std::vector<const char*> instanceExtensions = options.instanceExtensions;
+        const char* labelsSetting = std::getenv("NCR_DEBUG_LABELS");
+        bool labels = !(labelsSetting && *labelsSetting == '0');
+        if (labels)
+        {
+            uint32_t n = 0;
+            vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
+            std::vector<VkExtensionProperties> offered(n);
+            vkEnumerateInstanceExtensionProperties(nullptr, &n, offered.data());
+            labels = false;
+            for (const auto& e : offered) labels = labels || !std::strcmp(e.extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+            bool requested = false;
+            for (const char* e : instanceExtensions) requested = requested || !std::strcmp(e, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+            if (labels && !requested) instanceExtensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+        }
         VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
         ici.pApplicationInfo = &app;
-        ici.enabledExtensionCount = (uint32_t)options.instanceExtensions.size();
-        ici.ppEnabledExtensionNames = options.instanceExtensions.data();
+        ici.enabledExtensionCount = (uint32_t)instanceExtensions.size();
+        ici.ppEnabledExtensionNames = instanceExtensions.data();
         VK_CHECK(vkCreateInstance(&ici, nullptr, &instance));
+        if (labels)
+        {
+            cmdBeginLabel = (PFN_vkCmdBeginDebugUtilsLabelEXT)vkGetInstanceProcAddr(instance, "vkCmdBeginDebugUtilsLabelEXT");
+            cmdEndLabel = (PFN_vkCmdEndDebugUtilsLabelEXT)vkGetInstanceProcAddr(instance, "vkCmdEndDebugUtilsLabelEXT");
+            setObjectName = (PFN_vkSetDebugUtilsObjectNameEXT)vkGetInstanceProcAddr(instance, "vkSetDebugUtilsObjectNameEXT");
+            if (!cmdBeginLabel || !cmdEndLabel)
+            {
+                cmdBeginLabel = nullptr;
+                cmdEndLabel = nullptr;
+            }
+        }
+        std::printf("vulkan: pass labels and object names for frame captures %s\n",
+                    cmdBeginLabel ? "on (VK_EXT_debug_utils)" : labelsSetting && *labelsSetting == '0' ? "off (NCR_DEBUG_LABELS=0)" : "unavailable (no VK_EXT_debug_utils)");
         if (options.createSurface) surface = options.createSurface(instance);
 
         // A device that has ray queries. A desktop may list an integrated GPU as well, and in an order
@@ -470,7 +508,61 @@ struct Device
         }
     }
 
-    /// `label`: what the command buffer does, for the timeline (replay_timeline.h) when nothing names its parts.
+    /// The pass `name` starts in `cb`: the label of the pass recorded before it in `cb` ends, this one begins.
+    /// A capture tool (FrameProfiler, RenderDoc) shows the commands recorded until the next pass, or until
+    /// the command buffer ends (endPassLabel, called by submit and submitAsync), under this name.
+    void labelPass(VkCommandBuffer cb, const std::string& name) const
+    {
+        if (!cmdBeginLabel || cb == VK_NULL_HANDLE) return;
+        if (!labelled.insert(cb).second) cmdEndLabel(cb);
+        VkDebugUtilsLabelEXT label = {VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT};
+        label.pLabelName = name.c_str();
+        cmdBeginLabel(cb, &label);
+    }
+
+    /// Ends the pass label open in `cb`, if any: before vkEndCommandBuffer.
+    void endPassLabel(VkCommandBuffer cb) const
+    {
+        if (labelled.erase(cb) != 0) cmdEndLabel(cb);
+    }
+
+    /// After a vkBeginCommandBuffer the device did not make (a kept command buffer begun again): the
+    /// recording before it had its labels ended, and this one has none open yet.
+    void labelsReset(VkCommandBuffer cb) const { labelled.erase(cb); }
+
+    /// A label inside the current pass's label (a part of one pass), ended by popLabel in the same pass.
+    void pushLabel(VkCommandBuffer cb, const std::string& name) const
+    {
+        if (!cmdBeginLabel) return;
+        VkDebugUtilsLabelEXT label = {VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT};
+        label.pLabelName = name.c_str();
+        cmdBeginLabel(cb, &label);
+    }
+    void popLabel(VkCommandBuffer cb) const
+    {
+        if (cmdEndLabel) cmdEndLabel(cb);
+    }
+
+    /// A name for a Vulkan object (a pipeline, a buffer, an image, a command buffer), for capture tools.
+    template <typename Handle> void nameObject(VkObjectType type, Handle handle, const std::string& name) const
+    {
+        if (!setObjectName || handle == VK_NULL_HANDLE) return;
+        VkDebugUtilsObjectNameInfoEXT info = {VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT};
+        info.objectType = type;
+        info.objectHandle = (uint64_t)handle;
+        info.pObjectName = name.c_str();
+        setObjectName(device, &info);
+    }
+    void nameObject(const Buffer& b, const std::string& name) const { nameObject(VK_OBJECT_TYPE_BUFFER, b.buffer, name); }
+    void nameObject(const Texture& t, const std::string& name) const
+    {
+        nameObject(VK_OBJECT_TYPE_IMAGE, t.image, name);
+        nameObject(VK_OBJECT_TYPE_IMAGE_VIEW, t.view, name);
+        if (t.storageView != t.view) nameObject(VK_OBJECT_TYPE_IMAGE_VIEW, t.storageView, name + " (mip 0)");
+    }
+
+    /// `label`: what the command buffer does, for the timeline (replay_timeline.h) when nothing names its
+    /// parts, and the pass label it starts with in a capture.
     VkCommandBuffer begin(const char* label = nullptr) const
     {
         VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -489,6 +581,8 @@ struct Device
         static const VkCommandBufferUsageFlags usage = std::getenv("NCR_CB_FLAGS") ? (VkCommandBufferUsageFlags)std::atoi(std::getenv("NCR_CB_FLAGS")) : 0;   // DIAG
         bi.flags = usage;
         VK_CHECK(vkBeginCommandBuffer(cb, &bi));
+        labelsReset(cb);
+        if (label) labelPass(cb, label);
         if (Timeline* t = recording()) t->cbBegin(cb, label);
         return cb;
     }
@@ -499,6 +593,7 @@ struct Device
     {
         Timeline* timeline = recording();
         if (timeline) timeline->cbClose(cb);
+        endPassLabel(cb);
         VK_CHECK(vkEndCommandBuffer(cb));
         VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         VkFence fence;
@@ -543,6 +638,7 @@ struct Device
     {
         Timeline* timeline = recording();
         if (timeline) timeline->cbClose(cb);
+        endPassLabel(cb);
         VK_CHECK(vkEndCommandBuffer(cb));
         Pending p;
         p.cb = cb;

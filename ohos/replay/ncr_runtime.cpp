@@ -549,8 +549,8 @@ struct Runtime::State
         sharedTiles = networks == "npu" && !options.copyTiles && dev.sharedMemory;
         if (useTiles)
         {
-            createGrid(primGrid, checkpoint.primGrid, checkpoint.primGridMaster, checkpoint.primGridWorking);
-            createGrid(clsGrid, checkpoint.clsGrid, checkpoint.clsGridMaster, checkpoint.clsGridWorking);
+            createGrid(primGrid, "primary grid", checkpoint.primGrid, checkpoint.primGridMaster, checkpoint.primGridWorking);
+            createGrid(clsGrid, "cluster grid", checkpoint.clsGrid, checkpoint.clsGridMaster, checkpoint.clsGridWorking);
             if (networks == "npu")
             {
 #ifdef __OHOS__
@@ -844,11 +844,13 @@ struct Runtime::State
 
     static TileMemory tiles(const Buffer& b) { return TileMemory{b.as<uint16_t>(), b.fd, b.sharedSize}; }
 
-    void createGrid(Grid& g, const std::vector<uint16_t>& ema, const std::vector<float>& master, const std::vector<uint16_t>& working)
+    /// `name`: what its buffers are called in a frame capture.
+    void createGrid(Grid& g, const std::string& name, const std::vector<uint16_t>& ema, const std::vector<float>& master, const std::vector<uint16_t>& working)
     {
         g.elements = (uint32_t)ema.size();
         g.inference = dev.makeBuffer(ema.size() * 2, kStorage, true);
         std::memcpy(g.inference.data, ema.data(), ema.size() * 2);
+        dev.nameObject(g.inference, name + " (inference copy, EMA, fp16)");
         if (!training) return;
         g.master = dev.makeBuffer(master.size() * 4, kStorage, true);
         std::memcpy(g.master.data, master.data(), master.size() * 4);
@@ -858,6 +860,12 @@ struct Runtime::State
         g.secondMoment = zeroed(master.size() * 4);
         g.entrySteps = zeroed(master.size() * 4);
         g.gradient = zeroed(master.size() * 4);
+        dev.nameObject(g.master, name + " (master, fp32)");
+        dev.nameObject(g.training, name + " (training copy, fp16)");
+        dev.nameObject(g.firstMoment, name + " (Adam first moment)");
+        dev.nameObject(g.secondMoment, name + " (Adam second moment)");
+        dev.nameObject(g.entrySteps, name + " (Adam steps per entry)");
+        dev.nameObject(g.gradient, name + " (gradient)");
         g.optimizer.create(dev, ownPool, options.shaderDir + "/GridOptimizer.spv", 7, sizeof(OptimizerPush), 256);
         const Buffer* bound[7] = {&g.gradient, &g.master, &g.firstMoment, &g.secondMoment, &g.entrySteps, &g.training, &g.inference};
         for (uint32_t i = 0; i < 7; i++) g.optimizer.bind(dev, i, *bound[i]);
@@ -874,6 +882,8 @@ struct Runtime::State
         auto create = [&](bool spec, Buffer& x, Buffer& y, OwnPass& encode, OwnPass& decode) {
             x = tileBuffer(maxTiles * (spec ? cfg::kSpecInputDim : cfg::kDiffInputDim) * tile);
             y = tileBuffer(maxTiles * cfg::kOutputChannels * tile);
+            dev.nameObject(x, b.role + (spec ? " specular" : " diffuse") + " network input tiles");
+            dev.nameObject(y, b.role + (spec ? " specular" : " diffuse") + " network output tiles");
             encode.create(dev, ownPool, options.shaderDir + (spec ? "/EncodeSpec.spv" : "/EncodeDiff.spv"), 4, sizeof(EncodePush), 64);
             decode.create(dev, ownPool, options.shaderDir + "/DecodeOutputs.spv", 2, sizeof(DecodePush), 64);
             encode.bind(dev, 0, bake.buffer(b.role + (spec ? ".specInput" : ".diffInput")));
@@ -902,6 +912,10 @@ struct Runtime::State
             n.x = tileBuffer(maxTiles * channels * tile);
             n.target = tileBuffer(maxTiles * cfg::kOutputChannels * tile);
             n.gradient = tileBuffer(maxTiles * channels * tile);
+            const std::string net = b.role + (spec ? " specular" : " diffuse") + " training ";
+            dev.nameObject(n.x, net + "input tiles");
+            dev.nameObject(n.target, net + "target tiles");
+            dev.nameObject(n.gradient, net + "input gradient tiles");
             n.weightGradient.resize((spec ? specNet : diffNet).master.size());
             n.encode.create(dev, ownPool, options.shaderDir + (spec ? "/EncodeSpec.spv" : "/EncodeDiff.spv"), 4, sizeof(EncodePush), 64);
             n.targets.create(dev, ownPool, options.shaderDir + "/EncodeTargets.spv", 2, sizeof(TargetPush), 64);
@@ -1044,7 +1058,9 @@ struct Runtime::State
     /// A group is named after its first pass; every frame records the same groups.
     /// `key`: the name the group's kept command buffer goes by, where a frame submits several groups
     /// that start with the same pass (the encode of each NPU tile).
-    VkCommandBuffer record(const std::string& name, const std::string& key = std::string())
+    /// `label`: what a frame capture (FrameProfiler, RenderDoc) calls the pass, if not the key or the name:
+    /// the pass's commands are recorded under it (Device::labelPass). `name` is the timeline's.
+    VkCommandBuffer record(const std::string& name, const std::string& key = std::string(), const std::string& label = std::string())
     {
         if (!settings.keepCommandBuffers && !groupCbs.empty())
         {
@@ -1064,6 +1080,7 @@ struct Runtime::State
                 ai.commandBufferCount = 1;
                 VkCommandBuffer fresh = VK_NULL_HANDLE;
                 VK_CHECK(vkAllocateCommandBuffers(dev.device, &ai, &fresh));
+                dev.nameObject(VK_OBJECT_TYPE_COMMAND_BUFFER, fresh, "group from " + cbKey);
                 it = groupCbs.emplace(cbKey, fresh).first;
             }
             // Still on the GPU (a group that was not waited for, the last frame's tail): not before it is done.
@@ -1077,12 +1094,21 @@ struct Runtime::State
             keepCb = true;
             VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             VK_CHECK(vkBeginCommandBuffer(cb, &bi));   // the submit before waited for it, so it is free
+            dev.labelsReset(cb);
             if (Timeline* t = recording()) t->cbBegin(cb, nullptr);
         }
         if (cb == VK_NULL_HANDLE) cb = dev.begin();
         pendingNames += (pendingNames.empty() ? "" : " + ") + name;
         if (Timeline* t = recording()) t->cbSegment(cb, name);   // the GPU time of each pass
+        dev.labelPass(cb, !label.empty() ? label : !key.empty() ? key : name);
         return cb;
+    }
+
+    /// A call's name in a capture: its pass and the ray batch whose buffers it has bound, e.g.
+    /// "CompactBatch (lhs)" and "CompactBatch (rhs)" for the two calls of one pass.
+    static std::string callLabel(const Call& call)
+    {
+        return call.batch.empty() || call.batch == "-" ? call.pass : call.pass + " (" + call.batch + ")";
     }
 
     /// The held-back lookup, started on the GPU now, in a command buffer of its own that nobody waits
@@ -1114,7 +1140,7 @@ struct Runtime::State
         Call& call = *deferredLookup;
         deferredLookup = nullptr;
         beforeCall(call);
-        bake.dispatch(record(call.pass), call, call.dims[0], call.dims[1], call.dims[2], false);
+        bake.dispatch(record(call.pass, std::string(), callLabel(call)), call, call.dims[0], call.dims[1], call.dims[2], false);
         if (options.perPass) flush();
     }
 
@@ -1127,6 +1153,7 @@ struct Runtime::State
         {
             PrefixPath& created = prefixPaths[key];
             created.blockSums = dev.makeBuffer((VkDeviceSize)(count / kPrefixBlock + 1) * 4, kStorage, false);
+            dev.nameObject(created.blockSums, "prefix sum block sums (" + key + ")");
             created.pass.create(dev, ownPool, options.shaderDir + "/PrefixSum.spv", 3, sizeof(PrefixPush), 64);
             created.pass.bind(dev, 0, bake.bufferNow(role + (spec ? ".specIndex" : ".diffIndex")));
             created.pass.bind(dev, 1, created.blockSums);
@@ -1600,7 +1627,8 @@ struct Runtime::State
             if (u.pass == call.pass && bake.hasUniform(call, "g" + call.pass, u.member)) bake.setUniform(call, "g" + call.pass, u.member, u.bits);
     }
 
-    void dispatchWindowCall(Call& call, const Batch& b, const Window& w, uint32_t items)
+    /// `windowNote`: which window, in the call's label, when the render batch has more than one.
+    void dispatchWindowCall(Call& call, const Batch& b, const Window& w, uint32_t items, const std::string& windowNote)
     {
         const RecordTime recordTime{call.pass};
         uint32_t dims[3] = {call.dims[0], call.dims[1], call.dims[2]};
@@ -1609,7 +1637,8 @@ struct Runtime::State
         overrideUniforms(call);
         if (items != UINT32_MAX) dims[0] = items;
         if (dims[0] == 0) return;
-        bake.dispatch(record(call.pass), call, dims[0], dims[1], dims[2], call.pass == "ClusterSpatialReuse" && clusterAlternate);
+        bake.dispatch(record(call.pass, std::string(), callLabel(call) + windowNote), call, dims[0], dims[1], dims[2],
+                      call.pass == "ClusterSpatialReuse" && clusterAlternate);
         if (options.perPass) flush();
     }
 
@@ -1635,6 +1664,7 @@ struct Runtime::State
         if (capacity == 0) fail("the bake's render windows have no capacity");
         bool pendingTrain = trainPart && !trainBatch.empty();
         const uint32_t total = b.specSize + b.diffSize;
+        const uint32_t windows = std::max(1u, (total + capacity - 1) / capacity);
         uint32_t begin = 0;
         do
         {
@@ -1644,11 +1674,12 @@ struct Runtime::State
             w.specCount = std::min(count, b.specSize - w.specBegin);
             w.diffBegin = begin - w.specBegin;
             w.diffCount = count - w.specCount;
-            if (begin != 0) dispatchWindowCall(*windowCompact, b, w, UINT32_MAX);
+            const std::string windowNote = windows > 1 ? format(", window %u of %u", begin / capacity + 1, windows) : std::string();
+            if (begin != 0) dispatchWindowCall(*windowCompact, b, w, UINT32_MAX, windowNote);
             if (w.specCount != 0)
             {
                 if (!windowSpatial) fail("the bake has no ClusterSpatialReuse call for a frame with specular pixels");
-                dispatchWindowCall(*windowSpatial, b, w, w.specCount);
+                dispatchWindowCall(*windowSpatial, b, w, w.specCount, windowNote);
             }
             lastWindowNow = begin + count >= total;
             // An empty render window still owes the online optimizer its update.
@@ -1666,7 +1697,7 @@ struct Runtime::State
             }
             lastWindowNow = false;
             lookupNow();   // if no network ran that it could go beside: ResolvePass shows what it writes
-            dispatchWindowCall(*windowResolve, b, w, UINT32_MAX);
+            dispatchWindowCall(*windowResolve, b, w, UINT32_MAX, windowNote);
             begin += count;
         } while (begin < total);
         return end;
@@ -1731,7 +1762,8 @@ struct Runtime::State
                     // difference of two runs: (time with K - time with 1) / (K - 1).
                     const int repeat = options.perPass && std::getenv("NCR_BENCH_REPEAT") ? std::max(1, std::atoi(std::getenv("NCR_BENCH_REPEAT"))) : 1;
                     beforeCall(call);
-                    VkCommandBuffer c = record(call.pass + (repeat > 1 ? " x" + std::to_string(repeat) : ""));
+                    const std::string times = repeat > 1 ? " x" + std::to_string(repeat) : "";
+                    VkCommandBuffer c = record(call.pass + times, std::string(), callLabel(call) + times);
                     for (int r = 0; r < repeat; r++) bake.draw(c, call);
                     if (options.perPass) flush();
                     continue;
@@ -1777,7 +1809,8 @@ struct Runtime::State
                                        (benchPass && *benchPass ? call.pass == benchPass
                                                                 : call.pass == "GBufferFinish" || call.pass == "FirstSmoothPass" || call.pass == "DiffuseLookup");
                     const int repeat = bench ? std::max(1, std::atoi(std::getenv("NCR_BENCH_REPEAT"))) : 1;
-                    VkCommandBuffer c = record(call.pass + (repeat > 1 ? " x" + std::to_string(repeat) : ""));
+                    const std::string times = repeat > 1 ? " x" + std::to_string(repeat) : "";
+                    VkCommandBuffer c = record(call.pass + times, std::string(), callLabel(call) + times);
                     for (int r = 0; r < repeat; r++) bake.dispatch(c, call, dims[0], dims[1], dims[2], clusterCall && clusterAlternate);
                 }
                 if (options.perPass) flush();
@@ -2372,6 +2405,7 @@ Display::Display(const Device& dev, const std::string& shaderDir, const Texture&
     s->pass.create(dev, s->pool, shaderDir + "/Display.spv", {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                    sizeof(DisplayPush), 64);
     s->pixels = dev.makeBuffer((VkDeviceSize)s->width * s->height * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+    dev.nameObject(s->pixels, "display pixels (8 bits)");
     s->pass.bindImage(dev, 0, hdr.storageView);
     s->pass.bind(dev, 1, s->pixels);
 }

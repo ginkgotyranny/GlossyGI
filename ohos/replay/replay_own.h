@@ -51,6 +51,7 @@ struct OwnPass
         ci.layout = layout;
         VK_CHECK(vkCreateComputePipelines(dev.device, VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline));
         vkDestroyShaderModule(dev.device, module, nullptr);
+        dev.nameObject(VK_OBJECT_TYPE_PIPELINE, pipeline, name.substr(0, name.rfind(".spv")) + " (runtime's own pass)");
         VkDescriptorSetAllocateInfo da = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         da.descriptorPool = pool;
         da.descriptorSetCount = 1;

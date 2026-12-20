@@ -452,8 +452,10 @@ public:
 
         VkCommandBuffer cb = mDev.begin();
         if (Timeline* t = recording()) t->cbSegment(cb, "Display: tone mapping to 8 bits");
+        mDev.labelPass(cb, "Display: tone mapping to 8 bits");
         display.record(cb);
         if (Timeline* t = recording()) t->cbSegment(cb, "copy to the swapchain image");
+        mDev.labelPass(cb, "copy to the swapchain image");
         VkImageMemoryBarrier barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barrier.image = mImages[index];
@@ -473,6 +475,7 @@ public:
         barrier.dstAccessMask = 0;
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
         if (Timeline* t = recording()) t->cbClose(cb);
+        mDev.endPassLabel(cb);
         VK_CHECK(vkEndCommandBuffer(cb));
 
         const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -1117,6 +1120,9 @@ void renderLoop(const std::string& filesDir, NativeResourceManager* resources, c
     if (app.args.count("uniform")) app.options.addUniforms(app.arg("uniform", ""));
     app.model = app.arg("model", "bake");
 
+    // --labels=0: no pass labels and object names (VK_EXT_debug_utils) in this run, as NCR_DEBUG_LABELS=0 does for
+    // the replayer; the device reads the variable when it is created.
+    if (app.args.count("labels")) setenv("NCR_DEBUG_LABELS", app.arg("labels", "1").c_str(), 1);
     setStatus("creating the Vulkan device");
     DeviceOptions deviceOptions;
     deviceOptions.instanceExtensions = {VK_KHR_SURFACE_EXTENSION_NAME, VK_OHOS_SURFACE_EXTENSION_NAME};

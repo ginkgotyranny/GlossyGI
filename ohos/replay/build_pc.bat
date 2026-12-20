@@ -9,6 +9,9 @@ set OUT=%REPO%\ohos\_build\replay
 python "%~dp0compile_shaders.py" "%OUT%\shaders" || exit /b 1
 
 if not defined VSCMD_VER call "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat" > nul
-cl /nologo /std:c++17 /O2 /EHsc /W3 /I "%REPO%\external\vulkan-headers\include" "%~dp0ncr_replay.cpp" "%~dp0ncr_runtime.cpp" ^
+rem RenderDoc's in-application API header, when RenderDoc is installed: NCR_RENDERDOC_FRAME (ncr_replay.cpp).
+set RENDERDOC_INCLUDE=
+if exist "C:\Program Files\RenderDoc\renderdoc_app.h" set RENDERDOC_INCLUDE=/I "C:\Program Files\RenderDoc"
+cl /nologo /std:c++17 /O2 /EHsc /W3 /I "%REPO%\external\vulkan-headers\include" %RENDERDOC_INCLUDE% "%~dp0ncr_replay.cpp" "%~dp0ncr_runtime.cpp" ^
    /Fe:"%OUT%\ncr_replay.exe" /Fo:"%OUT%\\" /link "%REPO%\build\vulkan-implib\vulkan-1.lib"
 exit /b %ERRORLEVEL%

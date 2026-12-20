@@ -127,6 +127,7 @@ started from the home screen the app has none and uses the defaults.
 | `--no-train`, `--copy-tiles`, `--cpu-prefix-sum` | | as for the replayer |
 | `--loss=<n>` | 0 | print the training loss every n frames |
 | `--log-every=<n>` | 30 | per-pass times in the log every n frames |
+| `--labels=0\|1` | 1 | pass labels and object names for frame captures (`VK_EXT_debug_utils`); 0 leaves them out, as `NCR_DEBUG_LABELS=0` does for the replayer |
 | `--save-at=<frame>` | 0 | after that frame write `display.bin`, `trained.ckpt`, `schedule.txt` to `<files>/out`; with `--save-results` also every image and ray-batch buffer |
 
 ## Checking the screen without a hand on the phone

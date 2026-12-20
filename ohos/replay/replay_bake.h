@@ -228,9 +228,48 @@ public:
             }
         }
         createResources();
+        nameResources();
         buildAccelerationStructures();
         createPasses();
         loadTrack();
+    }
+
+    /// What a buffer or texture of the bake is called in a frame capture (Device::nameObject): its role in the
+    /// bake (render.specInput, cluster.prevPos) or else the shader variable it is first bound to, and its id.
+    std::map<uint32_t, std::string> bufferNames, textureNames;
+
+    void nameResources()
+    {
+        if (!dev.setObjectName) return;
+        std::map<uint32_t, std::string> buffer, texture;
+        for (const auto& [role, id] : named) buffer[id] += (buffer[id].empty() ? "" : ", ") + role;
+        for (const auto& [role, id] : namedTextures) texture[id] += (texture[id].empty() ? "" : ", ") + role;
+        if (vertexBuffer != UINT32_MAX && buffer.count(vertexBuffer) == 0) buffer[vertexBuffer] = "scene vertices";
+        if (indexBuffer != UINT32_MAX && buffer.count(indexBuffer) == 0) buffer[indexBuffer] = "scene indices";
+        for (const auto& [step, c] : calls)
+        {
+            const Pass& p = passes.at(c.pass);
+            for (const Element& e : c.elements)
+            {
+                if (e.kind != "buffer" && e.kind != "texture") continue;
+                std::map<uint32_t, std::string>& names = e.kind == "buffer" ? buffer : texture;
+                if (names.count(e.id) != 0) continue;
+                for (const Binding& b : p.bindings)
+                    if (b.set == e.set && b.binding == e.binding) names[e.id] = b.name + (b.count > 1 ? "[" + std::to_string(e.index) + "]" : "");
+            }
+        }
+        for (const auto& [id, b] : buffers)
+        {
+            const auto it = buffer.find(id);
+            bufferNames[id] = (it != buffer.end() ? it->second + " " : std::string()) + "(buffer " + std::to_string(id) + ")";
+            dev.nameObject(b, bufferNames[id]);
+        }
+        for (const auto& [id, t] : textures)
+        {
+            const auto it = texture.find(id);
+            textureNames[id] = (it != texture.end() ? it->second + " " : std::string()) + "(texture " + std::to_string(id) + ")";
+            dev.nameObject(t, textureNames[id]);
+        }
     }
 
     /// The scene as it is at one sample of the track: its buffers, its uniform block, the instance
@@ -957,6 +996,9 @@ private:
         ci.type = type;
         VkAccelerationStructureKHR as;
         VK_CHECK(dev.createAS(dev.device, &ci, nullptr, &as));
+        const std::string asName = format("bottom-level structure %zu", mAccelerationStorage.size());
+        dev.nameObject(VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR, as, asName);
+        dev.nameObject(mAccelerationStorage.back(), asName + " (storage)");
 
         Buffer scratch = dev.makeBuffer(sizes.buildScratchSize + 256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, false);
         info.dstAccelerationStructure = as;
@@ -1071,6 +1113,10 @@ private:
             ci.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
             VK_CHECK(dev.createAS(dev.device, &ci, nullptr, &tlas));
             mTlasScratch = dev.makeBuffer(sizes.buildScratchSize + 256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, false);
+            dev.nameObject(VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR, tlas, "top-level structure");
+            dev.nameObject(mAccelerationStorage.back(), "top-level structure (storage)");
+            dev.nameObject(mTlasScratch, "top-level structure (build scratch)");
+            dev.nameObject(mTlasInstanceBuffer, "top-level structure (instances)");
         }
         info.dstAccelerationStructure = tlas;
         info.scratchData.deviceAddress = (dev.address(mTlasScratch) + 255) & ~VkDeviceAddress(255);
@@ -1138,6 +1184,7 @@ public:
             buffers[second] = b;
             bufferLoaded[second] = false;
             bufferTwin[id] = second;
+            if (bufferNames.count(id) != 0) dev.nameObject(b, bufferNames.at(id) + ", second instance");
         }
         for (uint32_t id : textureIds)
         {
@@ -1152,6 +1199,7 @@ public:
             textures[second] = created;
             textureKept[second] = true;
             textureTwin[id] = second;
+            if (textureNames.count(id) != 0) dev.nameObject(created, textureNames.at(id) + ", second instance");
         }
         for (auto& [step, c] : calls)
         {
@@ -1192,6 +1240,7 @@ public:
             fb.height = p.height;
             fb.layers = 1;
             VK_CHECK(vkCreateFramebuffer(dev.device, &fb, nullptr, &p.framebufferTwin));
+            dev.nameObject(VK_OBJECT_TYPE_FRAMEBUFFER, p.framebufferTwin, p.name + " targets, second instances");
         }
     }
 
@@ -1275,6 +1324,7 @@ private:
             VK_CHECK(vkCreateComputePipelines(dev.device, VK_NULL_HANDLE, 1, &ci, nullptr, &p.pipeline));
             p.createMs = msSince(start);
             totalMs += p.createMs;
+            dev.nameObject(VK_OBJECT_TYPE_PIPELINE, p.pipeline, name);
             if (std::getenv("NCR_BIND_DIAG")) std::printf("diag: pipeline %s created in %.0f ms (%zu bytes of SPIR-V)\n", name.c_str(), p.createMs, code.size());
             if (dev.pipelineStats) dev.printPipelineStats(p.pipeline, name);
             vkDestroyShaderModule(dev.device, module, nullptr);
@@ -1594,6 +1644,8 @@ private:
             VK_CHECK(vkCreateImageView(dev.device, &vi, nullptr, &depthView));
             depthWidth = p.width;
             depthHeight = p.height;
+            dev.nameObject(VK_OBJECT_TYPE_IMAGE, depthImage, "depth of the raster passes");
+            dev.nameObject(VK_OBJECT_TYPE_IMAGE_VIEW, depthView, "depth of the raster passes");
         }
         if (depthWidth != p.width || depthHeight != p.height)
             fail(format("%s draws %ux%u pixels, the bake's depth buffer has %ux%u", p.name.c_str(), p.width, p.height, depthWidth, depthHeight));
@@ -1660,12 +1712,15 @@ private:
         fb.layers = 1;
         VK_CHECK(vkCreateFramebuffer(dev.device, &fb, nullptr, &p.framebuffer));
         p.framebufferExtraViews.assign(views.begin() + p.targetCount, views.end());
+        dev.nameObject(VK_OBJECT_TYPE_RENDER_PASS, p.renderPass, p.name);
+        dev.nameObject(VK_OBJECT_TYPE_FRAMEBUFFER, p.framebuffer, p.name + " targets");
 
         // The geometry instance ids, one per instance: a draw's first instance picks its own.
         uint32_t maxId = 0;
         for (const Geometry& g : geometry) maxId = std::max(maxId, g.id);
         p.instanceIds = dev.makeBuffer((VkDeviceSize)(maxId + 1) * 4, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, true);
         for (uint32_t i = 0; i <= maxId; i++) p.instanceIds.as<uint32_t>()[i] = i;
+        dev.nameObject(p.instanceIds, p.name + " instance ids");
 
         VkShaderModule modules[2];
         const char* stages[2] = {".vs.spv", ".ps.spv"};
@@ -1743,6 +1798,7 @@ private:
         ci.layout = p.layout;
         ci.renderPass = p.renderPass;
         VK_CHECK(vkCreateGraphicsPipelines(dev.device, VK_NULL_HANDLE, 1, &ci, nullptr, &p.pipeline));
+        dev.nameObject(VK_OBJECT_TYPE_PIPELINE, p.pipeline, p.opaqueStage ? p.name + " (alpha-tested geometry)" : p.name);
         if (p.opaqueStage)
         {
             const std::vector<char> code = readFile(dir + "/spirv/" + p.name + ".opaque.ps.spv");
@@ -1754,6 +1810,7 @@ private:
             stageInfos[1].module = opaque;
             VK_CHECK(vkCreateGraphicsPipelines(dev.device, VK_NULL_HANDLE, 1, &ci, nullptr, &p.opaquePipeline));
             vkDestroyShaderModule(dev.device, opaque, nullptr);
+            dev.nameObject(VK_OBJECT_TYPE_PIPELINE, p.opaquePipeline, p.name + " (geometry without alpha test)");
         }
         for (VkShaderModule m : modules) vkDestroyShaderModule(dev.device, m, nullptr);
     }
@@ -1871,6 +1928,8 @@ public:
                 if (cull && outsideView(i, viewProjection)) continue;
                 if (!bound)
                 {
+                    // In a capture the two rounds are parts of the pass's label.
+                    if (p.opaquePipeline) dev.pushLabel(cb, p.name + (round == 0 ? ": geometry without alpha test" : ": alpha-tested geometry"));
                     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (p.opaquePipeline && round == 0) ? p.opaquePipeline : p.pipeline);
                     bound = true;
                 }
@@ -1889,6 +1948,7 @@ public:
                 }
                 vkCmdDrawIndexed(cb, g.indexCount, 1, g.index16 ? g.ibOffset * 2 : g.ibOffset, (int32_t)g.vbOffset, g.id);
             }
+            if (bound && p.opaquePipeline) dev.popLabel(cb);
         }
         vkCmdEndRenderPass(cb);
     }
@@ -1937,6 +1997,8 @@ private:
                         Buffer b = dev.makeBuffer(std::max<VkDeviceSize>(e.id, 16), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
                         const std::vector<char> data = readFile(dir + "/" + e.file);
                         std::memcpy(b.data, data.data(), std::min<size_t>(data.size(), (size_t)b.size));
+                        dev.nameObject(b, key == binding->name ? binding->name + " (scene uniforms)"
+                                                               : binding->name + " (uniforms of " + c.pass + ", step " + std::to_string(c.step) + ")");
                         it = mUniformBuffers.emplace(key, b).first;
                     }
                     c.uniformBlocks[binding->name] = &it->second;

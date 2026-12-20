@@ -59,16 +59,72 @@
 //                     after the first, as JSON for ohos/tools/timeline_chart.py; --timeline-frames F:N records
 //                     the frames F .. F + N - 1 instead (counted from 0)
 //
+// Frame captures: every pass is a VK_EXT_debug_utils label and pipelines and resources have names
+// (Device::labelPass), as in the app. On Windows, run under RenderDoc with the environment variable
+// NCR_RENDERDOC_FRAME=N, frame N (counted from 0) is captured: the replayer presents nothing, so
+// RenderDoc's own triggers never fire (renderdoccmd capture -w -c <file> ncr_replay.exe ...).
+//
 // The same source builds for Windows (build_pc.bat) and for OpenHarmony (run_device.sh).
 #include "ncr_runtime.h"
 
 #include <exception>
 #include <map>
 
+#if defined(_WIN32) && __has_include(<renderdoc_app.h>)   // build_pc.bat adds RenderDoc's folder when it is installed
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <renderdoc_app.h>
+#define NCR_RENDERDOC 1
+#endif
+
 using namespace replay;
 
 namespace
 {
+#ifdef NCR_RENDERDOC
+/// RenderDoc's in-application API, when the replayer runs under RenderDoc and NCR_RENDERDOC_FRAME names a frame.
+struct RenderDocCapture
+{
+    RENDERDOC_API_1_1_2* api = nullptr;
+    int frame = -1;
+    void* device = nullptr;
+
+    explicit RenderDocCapture(VkInstance instance)
+    {
+        const char* wanted = std::getenv("NCR_RENDERDOC_FRAME");
+        if (!wanted || !*wanted) return;
+        HMODULE module = GetModuleHandleA("renderdoc.dll");
+        pRENDERDOC_GetAPI getApi = module ? (pRENDERDOC_GetAPI)GetProcAddress(module, "RENDERDOC_GetAPI") : nullptr;
+        if (!getApi || !getApi(eRENDERDOC_API_Version_1_1_2, (void**)&api))
+        {
+            api = nullptr;
+            std::printf("renderdoc: NCR_RENDERDOC_FRAME is set, but the replayer does not run under RenderDoc\n");
+            return;
+        }
+        frame = std::atoi(wanted);
+        device = RENDERDOC_DEVICEPOINTER_FROM_VKINSTANCE(instance);
+    }
+    void begin(uint32_t f) const
+    {
+        if (api && (int)f == frame) api->StartFrameCapture(device, nullptr);
+    }
+    void end(uint32_t f) const
+    {
+        if (!api || (int)f != frame) return;
+        const uint32_t ok = api->EndFrameCapture(device, nullptr);
+        std::printf("renderdoc: frame %u %s\n", f, ok ? "captured" : "not captured");
+    }
+};
+#else
+struct RenderDocCapture
+{
+    explicit RenderDocCapture(VkInstance) {}
+    void begin(uint32_t) const {}
+    void end(uint32_t) const {}
+};
+#endif
+
 int run(int argc, char** argv)
 {
     if (argc < 4)
@@ -189,16 +245,19 @@ int run(int argc, char** argv)
     std::vector<std::string> segmentOrder;
     std::map<std::string, std::pair<double, uint32_t>> segmentMs;
     uint32_t events = 0;
+    const RenderDocCapture capture(dev.instance);
     for (uint32_t frame = 0; frame < frames; frame++)
     {
         for (const auto& [at, setting] : settingsAt)
             if (at == frame && !runtime.set(setting.first, setting.second)) fail("no setting named " + setting.first + " (--list-settings)");
         if (gTimeline) gTimeline->beginFrame();
+        capture.begin(frame);
         // --overlap: as the app runs its frames. The next frame's time step is asked for inside the frame; the
         // last frame starts no next one.
         const std::function<double()> next = [&]() { return dt; };
         if (overlap) runtime.frame(frame == 0 ? 0.0 : dt, true, frame + 1 < frames ? next : std::function<double()>());
         else runtime.frame(frame == 0 ? 0.0 : dt);
+        capture.end(frame);
         if (gTimeline) gTimeline->endFrame();
         frameMs.push_back(runtime.lastFrameMs());
         events |= runtime.lastEvents();
