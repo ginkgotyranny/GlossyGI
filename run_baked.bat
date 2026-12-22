@@ -24,11 +24,9 @@ rem            --rhs-glossy-bounces N   as for run.bat (2 with the table)
 rem   An option given on the command line is not asked for in interactive mode.
 rem
 rem Which file runs:
-rem   - the static scene file (scene-v4.pyscene) where the scene has one. With
-rem     camera animation on, the camera travels the path of the scene's animated
-rem     variant: the static file carries that path and adds it when
-rem     NCR_STATIC_CAMERA_PATH=1, which this script sets. The objects and lights
-rem     that move in the animated variant stay where the static file has them.
+rem   - the static scene file (scene-v4.pyscene) where the scene has one. run.bat
+rem     loads the same camera path as the animated variant and can pause it at
+rem     its first key. Objects and lights always stay at their time-zero transforms.
 rem   - otherwise the animated one (scene-animation.pyscene), which is what the
 rem     table of such a scene was baked for. Only the camera moves in those files.
 rem   "anim" is refused: a scene with a static file has no table for its animated one.
@@ -195,9 +193,7 @@ if not defined MIRROR_ALBEDO (
 :options_done
 
 rem ---------------------------------------------------------------------------
-rem The camera path. An animated file has it and run.bat's --camera-anim switches
-rem it; a static file adds it only when NCR_STATIC_CAMERA_PATH=1 (a value left in
-rem the calling shell does not count).
+rem run.bat applies the camera switch to both scene variants.
 rem ---------------------------------------------------------------------------
 if not defined CAMERA_ANIM set "CAMERA_ANIM=on"
 for %%v in (1 true yes) do if /i "!CAMERA_ANIM!"=="%%v" set "CAMERA_ANIM=on"
@@ -206,9 +202,6 @@ if /i not "!CAMERA_ANIM!"=="on" if /i not "!CAMERA_ANIM!"=="off" (
     echo Error: --camera-anim takes on or off, not '!CAMERA_ANIM!'
     exit /b 1
 )
-set "NCR_STATIC_CAMERA_PATH="
-if "!VARIANT!"=="static" if /i "!CAMERA_ANIM!"=="on" set "NCR_STATIC_CAMERA_PATH=1"
-if defined NCR_RUN_DRYRUN if defined NCR_STATIC_CAMERA_PATH echo [dryrun] set NCR_STATIC_CAMERA_PATH=1
 
 rem ---------------------------------------------------------------------------
 rem Launch through run.bat, which checks the other on / off values.

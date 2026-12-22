@@ -151,7 +151,11 @@ struct PostFilterPass
         const float3 rgbB = 0.5f * rgbA + 0.25f * (sampleB0 + sampleB1);
 
         const float lumaB = luma(rgbB);
-        return fxaaExpand((lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB);
+        // A small training update can move B across the luma bounds even on a
+        // stationary edge. Blend the two filters near that boundary in compressed space.
+        const float halfWidth = clamp((lumaMax - lumaMin) * 0.125f, 1.f / 1024.f, 1.f / 64.f);
+        const float margin = min(lumaB - lumaMin, lumaMax - lumaB);
+        return fxaaExpand(lerp(rgbA, rgbB, smoothstep(-halfWidth, halfWidth, margin)));
     }
 
     /** Conservative single-pixel HDR outlier repair, after bilateral and FXAA. All eight neighbours must belong to a locally continuous

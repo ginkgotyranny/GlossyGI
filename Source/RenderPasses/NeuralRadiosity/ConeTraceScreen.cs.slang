@@ -858,9 +858,12 @@ struct ConeTraceScreen
     {
         if (idx >= specSize) return;
 
-        // Rotate the compacted work order so budget exhaustion does not always
-        // disadvantage the same screen region. Pixel RNG remains unchanged.
-        const uint sourceIdx = enableRayBudget != 0 ? (idx + (frameCount * 2654435761u) % specSize) % specSize : idx;
+        // Rotate by a fraction of the active rows. A one-pixel coverage change
+        // then moves the start by at most one row, without changing the pixel RNG.
+        // Split the product to evaluate floor(phase * size / 65536) in 32 bits.
+        const uint phase = (frameCount * 2654435761u) >> 16;
+        const uint first = phase * (specSize >> 16) + ((phase * (specSize & 0xffffu)) >> 16);
+        const uint sourceIdx = enableRayBudget != 0 ? (idx + first) % specSize : idx;
         const uint2 pixel = decodeSpecSrcPixel(specSrc[sourceIdx], frameDim);
         if (any(pixel >= frameDim)) return;
         const uint pixIdx = pixel.y * frameDim.x + pixel.x;

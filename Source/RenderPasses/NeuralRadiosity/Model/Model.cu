@@ -21,6 +21,7 @@
 #include "tiny-cuda-nn/config.h"
 #include "tiny-cuda-nn/loss.h"
 #include "tiny-cuda-nn/optimizer.h"
+#include "tiny-cuda-nn/optimizers/ema.h"
 #include "tiny-cuda-nn/trainer.h"
 
 
@@ -605,6 +606,7 @@ void NRModel::train(ModelIOPtrs diffPtrs, ModelIOPtrs specPtrs) {
         saveState(gDump.dir + "/train_before.ckpt");
         gDump.note(fmt::format("scalar learning_rate {}", mLearningRate));
         gDump.note(fmt::format("scalar ema_decay {}", mEmaDecay));
+        gDump.note(fmt::format("scalar loaded_ema {}", int(mHasLoadedEma)));
         gDump.note(fmt::format("scalar loss_scale {}", lossScale));
         gDump.note(fmt::format("scalar diff_size {}", diffBatchSize > 0 ? diffPtrs.size : 0));
         gDump.note(fmt::format("scalar spec_size {}", specBatchSize > 0 ? specPtrs.size : 0));
@@ -786,15 +788,26 @@ void NRModel::train(ModelIOPtrs diffPtrs, ModelIOPtrs specPtrs) {
         diagnostic["optimizer_steps_before"] = {mpDiffNetOpt->step(), mpSpecNetOpt->step(), mpPrimGridOpt->step(), mpClsGridOpt->step()};
         mLastTrainingDiagnostics = diagnostic.dump();
     }
+    auto update = [&](const auto& optimizer, auto& master, auto& working, auto& gradient) {
+        if (!mHasLoadedEma) {
+            optimizer->step(mTrainStream, lossScale, master->data(), working->data(), gradient->data());
+            return;
+        }
+        // NRCK restores a normalized half-precision EMA. Adam starts without
+        // moments, but zero-start EMA debiasing would discard the loaded average.
+        optimizer->nested(0)->step(mTrainStream, lossScale, master->data(), working->data(), gradient->data());
+        tcnn::linear_kernel(tcnn::ema_step_half_precision<precision_t>, 0, mTrainStream,
+            optimizer->n_weights(), mEmaDecay, 1.f, 1.f, working->data(), optimizer->custom_weights());
+    };
     if (diffBatchSize > 0) {
-        mpDiffNetOpt->step(mTrainStream, lossScale, mpDiffParamsFull->data(), mpDiffParams->data(), mpDiffParamsGradient->data());
+        update(mpDiffNetOpt, mpDiffParamsFull, mpDiffParams, mpDiffParamsGradient);
     }
     if (specBatchSize > 0) {
-        mpSpecNetOpt->step(mTrainStream, lossScale, mpSpecParamsFull->data(), mpSpecParams->data(), mpSpecParamsGradient->data());
-        mpClsGridOpt->step(mTrainStream, lossScale, mpClsGridsFull->data(), mpClsGrids->data(), mpClsGridsGradient->data());
+        update(mpSpecNetOpt, mpSpecParamsFull, mpSpecParams, mpSpecParamsGradient);
+        update(mpClsGridOpt, mpClsGridsFull, mpClsGrids, mpClsGridsGradient);
     }
     if (diffBatchSize > 0 || specBatchSize > 0) {
-        mpPrimGridOpt->step(mTrainStream, lossScale, mpPrimGridsFull->data(), mpPrimGrids->data(), mpPrimGridsGradient->data());
+        update(mpPrimGridOpt, mpPrimGridsFull, mpPrimGrids, mpPrimGridsGradient);
     }
     if (dump) {
         saveState(gDump.dir + "/train_after.ckpt");
@@ -945,6 +958,7 @@ void NRModel::loadState(const std::string& path) {
     readDeviceBlock(f, mpSpecParamsInference, mpSpecParams->bytes());
 
     CUDA_CHECK_THROW(cudaDeviceSynchronize());
+    mHasLoadedEma = true;
     fmt::print("NRModel::loadState: loaded {}\n", path);
 }
 

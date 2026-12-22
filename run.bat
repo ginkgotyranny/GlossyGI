@@ -312,6 +312,9 @@ echo ============================================
 
 set "LAUNCH_SCRIPT=%ROOT%!SCRIPT_PATH!"
 set "LAUNCH_ARGS="
+rem A static scene freezes the objects and lights. Both variants share the camera control.
+set "NCR_STATIC_CAMERA_PATH="
+if /i "%SCENE_FILE%"=="%SCENE_BASE%\scene-v4.pyscene" set "NCR_STATIC_CAMERA_PATH=1"
 if /i "!CAMERA_ANIM!"=="off" (
     rem The camera's flag lives in the scene, which Mogwai loads after --script. scripts\run_launch.py,
     rem run after the scene (--deferred), sets it and then runs the chosen script.
@@ -329,6 +332,7 @@ if /i "!DIFFUSE_GI!"=="baked" set "NCR_DIFFUSE_GI=baked"
 if defined RHS_GLOSSY_BOUNCES set "NCR_RHS_GLOSSY_BOUNCES=!RHS_GLOSSY_BOUNCES!"
 
 if defined NCR_RUN_DRYRUN (
+    if defined NCR_STATIC_CAMERA_PATH echo [dryrun] set NCR_STATIC_CAMERA_PATH=!NCR_STATIC_CAMERA_PATH!
     if defined NCR_GRAPH_SCRIPT echo [dryrun] set NCR_GRAPH_SCRIPT=!NCR_GRAPH_SCRIPT!
     if defined NCR_CAMERA_ANIMATED echo [dryrun] set NCR_CAMERA_ANIMATED=!NCR_CAMERA_ANIMATED!
     if defined NCR_MIRROR_ALBEDO echo [dryrun] set NCR_MIRROR_ALBEDO=!NCR_MIRROR_ALBEDO!

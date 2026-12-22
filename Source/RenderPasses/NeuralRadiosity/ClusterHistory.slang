@@ -300,7 +300,9 @@ bool clusterInCone(float3 anchor, float3 pos, float3 reflectDir, float cosLobe, 
     float3 d = anchor - pos;
     t = dot(d, reflectDir);
     float len = length(d);
-    if (t <= 0.f || len < 1e-8f) return false;
+    // A zero-width cone has no strict interior. Roundoff in the normalized
+    // dot product can otherwise admit an anchor with a cosine above one.
+    if (cosLobe >= 1.f || t <= 0.f || len < 1e-8f) return false;
     return (t / len) > cosLobe;
 }
 

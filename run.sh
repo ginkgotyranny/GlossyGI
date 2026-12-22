@@ -12,7 +12,7 @@
 #   ./run.sh pt
 #
 # Scene suffix:
-#   (default)  -> scene-v4.pyscene        (static)
+#   static     -> scene-v4.pyscene        (default)
 #   anim       -> scene-animation.pyscene  (animated)
 #
 # Options:
@@ -29,7 +29,6 @@ set -e
 # --- paths ---
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN="$ROOT/build/linux-gcc/bin/Release/Mogwai"
-export LD_PRELOAD=/lib/x86_64-linux-gnu/libpng16.so.16
 
 # --- script registry: short name -> script path ---
 declare -A SCRIPTS=(
@@ -96,6 +95,7 @@ while [[ $# -gt 0 ]]; do
         --mirror-albedo) MIRROR_ALBEDO="$2"; shift 2 ;;
         --train-schedule) TRAIN_SCHEDULE="$2"; shift 2 ;;
         anim|animation) SCENE_SUFFIX="anim"; shift ;;
+        static|v4)      SCENE_SUFFIX="static"; shift ;;
         *)
             if [[ -z "$SCRIPT_KEY" ]]; then
                 SCRIPT_KEY="$1"
@@ -240,7 +240,10 @@ echo "============================================"
 
 # --- launch ---
 # Options for Mogwai's scripts (scripts/run_launch.py, scripts/NeuralRadiosity.py) come from here only.
-unset NCR_GRAPH_SCRIPT NCR_CAMERA_ANIMATED NCR_MIRROR_ALBEDO NCR_TRAIN_SCHEDULE
+unset NCR_GRAPH_SCRIPT NCR_CAMERA_ANIMATED NCR_MIRROR_ALBEDO NCR_TRAIN_SCHEDULE NCR_STATIC_CAMERA_PATH
+if [[ "$SCENE_FILE" == */scene-v4.pyscene ]]; then
+    export NCR_STATIC_CAMERA_PATH=1
+fi
 LAUNCH_SCRIPT="$SCRIPT_FULL"
 LAUNCH_ARGS=()
 if [[ "$CAMERA_ANIM" == "off" ]]; then
@@ -260,10 +263,11 @@ case "$TRAIN_SCHEDULE" in
 esac
 CMD=("$BIN" "${LAUNCH_ARGS[@]}" --width "$WIDTH" --height "$HEIGHT" --script "$LAUNCH_SCRIPT" --scene "$SCENE_FILE")
 if [[ -n "$NCR_RUN_DRYRUN" ]]; then
-    for v in NCR_GRAPH_SCRIPT NCR_CAMERA_ANIMATED NCR_MIRROR_ALBEDO NCR_TRAIN_SCHEDULE; do
+    for v in NCR_GRAPH_SCRIPT NCR_CAMERA_ANIMATED NCR_MIRROR_ALBEDO NCR_TRAIN_SCHEDULE NCR_STATIC_CAMERA_PATH; do
         [[ -n "${!v}" ]] && echo "[dryrun] $v=${!v}"
     done
     echo "[dryrun] ${CMD[*]}"
     exit 0
 fi
+export LD_PRELOAD=/lib/x86_64-linux-gnu/libpng16.so.16
 exec "${CMD[@]}"

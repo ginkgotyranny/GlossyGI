@@ -129,6 +129,7 @@ private:
     bool mOnline = false;
     float mLearningRate = NCR_ADAM_LR;
     float mEmaDecay = NCR_EMA_DECAY;
+    bool mHasLoadedEma = false;
 
     std::shared_ptr<tcnn::pcg32> mpRng;
 
